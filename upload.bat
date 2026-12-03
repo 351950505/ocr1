@@ -4,7 +4,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 :: 已去掉原地址中 .git 前多余的斜杠
-set "REPO_URL=https://github.com/351950505/OCR.git"
+set "REPO_URL=https://github.com/351950505/ocr1"
 
 where git >nul 2>&1
 if errorlevel 1 (
