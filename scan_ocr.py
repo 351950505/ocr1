@@ -93,29 +93,48 @@ class PPOcr:
         np = self.np
         mask = pm > thr
         H, W = mask.shape
-        seen = np.zeros_like(mask)
+        mask_l = mask.tolist()
+        pm_l = pm.tolist()
+        seen_l = [[False] * W for _ in range(H)]
         out = []
-        for y0, x0 in zip(*np.nonzero(mask)):
-            if seen[y0, x0]:
+        ys, xs = np.nonzero(mask)
+        for y0, x0 in zip(ys.tolist(), xs.tolist()):
+            if seen_l[y0][x0]:
                 continue
             q = deque([(y0, x0)])
-            seen[y0, x0] = True
-            pts = []
+            seen_l[y0][x0] = True
+            ymin = ymax = y0
+            xmin = xmax = x0
+            cnt = 0
+            psum = 0.0
             while q:
                 y, x = q.popleft()
-                pts.append((y, x))
-                for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    yy, xx = y + dy, x + dx
-                    if 0 <= yy < H and 0 <= xx < W and mask[yy, xx] and not seen[yy, xx]:
-                        seen[yy, xx] = True
-                        q.append((yy, xx))
-            if len(pts) < 10:
+                cnt += 1
+                psum += pm_l[y][x]
+                if y < ymin:
+                    ymin = y
+                elif y > ymax:
+                    ymax = y
+                if x < xmin:
+                    xmin = x
+                elif x > xmax:
+                    xmax = x
+                if y + 1 < H and mask_l[y + 1][x] and not seen_l[y + 1][x]:
+                    seen_l[y + 1][x] = True
+                    q.append((y + 1, x))
+                if y > 0 and mask_l[y - 1][x] and not seen_l[y - 1][x]:
+                    seen_l[y - 1][x] = True
+                    q.append((y - 1, x))
+                if x + 1 < W and mask_l[y][x + 1] and not seen_l[y][x + 1]:
+                    seen_l[y][x + 1] = True
+                    q.append((y, x + 1))
+                if x > 0 and mask_l[y][x - 1] and not seen_l[y][x - 1]:
+                    seen_l[y][x - 1] = True
+                    q.append((y, x - 1))
+            if cnt < 10:
                 continue
-            p = np.array(pts)
-            ymin, xmin = p.min(0)
-            ymax, xmax = p.max(0)
             w, h = xmax - xmin + 1, ymax - ymin + 1
-            if min(w, h) < 3 or float(pm[p[:, 0], p[:, 1]].mean()) < box_thr:
+            if min(w, h) < 3 or (psum / cnt) < box_thr:
                 continue
             d = (w * h * unclip) / (2 * (w + h))
             out.append((max(0, xmin - d), max(0, ymin - d), min(W, xmax + 1 + d), min(H, ymax + 1 + d)))
@@ -419,16 +438,19 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
 
     state = {"pp": None, "tess": None, "tess_checked": False}
     jobs = {}
+    init_lock = threading.Lock()         # 防止预加载与首个请求并发初始化模型
+    jobs_lock = threading.Lock()
     run_lock = threading.Lock()          # 一次只识别一份，免得抢 CPU
     MAX_BODY = 400 * 1024 * 1024
 
     def get_engines():
-        if state["pp"] is None:
-            state["pp"] = PPOcr(args["pp_threads"])
-        if not state["tess_checked"]:
-            state["tess"] = None if args["no_tess"] else find_tesseract()
-            state["tess_checked"] = True
-        return state["pp"], state["tess"]
+        with init_lock:
+            if state["pp"] is None:
+                state["pp"] = PPOcr(args["pp_threads"])
+            if not state["tess_checked"]:
+                state["tess"] = None if args["no_tess"] else find_tesseract()
+                state["tess_checked"] = True
+            return state["pp"], state["tess"]
 
     def run_job(jid, data, name, force_all):
         job = jobs[jid]
@@ -498,13 +520,26 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                                         "models": all(os.path.isfile(os.path.join(MODELS, f)) for f in
                                                       ("PP-OCRv5_mobile_det_infer.onnx", "PP-OCRv5_mobile_rec_infer.onnx", "ppocrv5_dict.txt"))})
             if u.path.startswith("/job/"):
-                j = jobs.get(u.path[5:])
-                if not j:
-                    return self._json(404, {"state": "error", "error": "没有这个任务"})
-                out = {k: j.get(k) for k in ("state", "msg", "page", "total", "error")}
-                if j.get("state") == "done":
-                    out["pack"] = j.get("pack")
+                with jobs_lock:
+                    j = jobs.get(u.path[5:])
+                    if not j:
+                        return self._json(404, {"state": "error", "error": "没有这个任务"})
+                    out = {k: j.get(k) for k in ("state", "msg", "page", "total", "error")}
+                    if j.get("state") == "done":
+                        out["pack"] = j.get("pack")
                 return self._json(200, out)
+            if u.path in ("/libs/pdf.min.js", "/libs/pdf.worker.min.js", "/libs/exceljs.min.js"):
+                fp = os.path.join(HERE, "libs", os.path.basename(u.path))
+                if os.path.isfile(fp):
+                    b = open(fp, "rb").read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.send_header("Cache-Control", "max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                return self._json(404, {"error": "本地离线库未放置"})
             if u.path in ("/", "/index.html", "/pdf转excel.html"):
                 for fn in ("pdf转excel.html", "index.html"):
                     fp = os.path.join(HERE, fn)
@@ -539,10 +574,11 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
             if not data.startswith(b"%PDF"):
                 return self._json(400, {"error": "收到的不是 PDF"})
             jid = uuid.uuid4().hex[:12]
-            jobs[jid] = {"state": "queued", "msg": "排队中…"}
-            # 只留最近 6 个任务，免得结果占内存
-            for old in list(jobs)[:-6]:
-                jobs.pop(old, None)
+            with jobs_lock:
+                jobs[jid] = {"state": "queued", "msg": "排队中…"}
+                # 只留最近 6 个任务，免得结果占内存
+                for old in list(jobs)[:-6]:
+                    jobs.pop(old, None)
             threading.Thread(target=run_job, args=(jid, data, name, force_all), daemon=True).start()
             self._json(200, {"job": jid})
 
