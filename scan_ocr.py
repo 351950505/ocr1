@@ -58,8 +58,14 @@ class PPOcr:
         self.np = np
         so = ort.SessionOptions()
         so.intra_op_num_threads = max(1, threads)
-        det = os.path.join(MODELS, "PP-OCRv5_mobile_det_infer.onnx")
-        rec = os.path.join(MODELS, "PP-OCRv5_mobile_rec_infer.onnx")
+        det_srv = os.path.join(MODELS, "PP-OCRv5_server_det_infer.onnx")
+        rec_srv = os.path.join(MODELS, "PP-OCRv5_server_rec_infer.onnx")
+        det = det_srv if os.path.isfile(det_srv) else os.path.join(MODELS, "PP-OCRv5_mobile_det_infer.onnx")
+        rec = rec_srv if os.path.isfile(rec_srv) else os.path.join(MODELS, "PP-OCRv5_mobile_rec_infer.onnx")
+        self.model_tag = "%s + %s" % (
+            "server_det" if det == det_srv else "mobile_det",
+            "server_rec" if rec == rec_srv else "mobile_rec",
+        )
         self.det = ort.InferenceSession(det, so, providers=["CPUExecutionProvider"])
         self.rec = ort.InferenceSession(rec, so, providers=["CPUExecutionProvider"])
         lines = open(os.path.join(MODELS, "ppocrv5_dict.txt"), encoding="utf-8").read().split("\n")
@@ -76,17 +82,23 @@ class PPOcr:
             if 0x21 <= o <= 0x7E or ch in LATIN_EXTRA or ch in ZH_PUNCT or _is_gb2312_hanzi(ch):
                 allowed.append(i)
         self.allowed = np.array([0] + allowed + [n - 1], dtype=np.int64)
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        self._det_scale = (1.0 / (255.0 * std)).astype(np.float32)
+        self._det_shift = (mean / std).astype(np.float32)
+        self._batch_ok = True
 
-    def _detect(self, img):
+    def _detect(self, img, long_side=DET_LONG_SIDE):
         np = self.np
         from PIL import Image
         w, h = img.size
-        s = DET_LONG_SIDE / max(w, h)
+        s = long_side / max(w, h)
         nw = max(32, int(round(w * s / 32)) * 32)
         nh = max(32, int(round(h * s / 32)) * 32)
-        a = np.asarray(img.resize((nw, nh), Image.BILINEAR), dtype=np.float32) / 255.0
-        a = (a - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
-        pm = self.det.run(None, {"x": a.transpose(2, 0, 1)[None].astype(np.float32)})[0][0, 0]
+        a = np.array(img.resize((nw, nh), Image.BILINEAR), dtype=np.float32)
+        a *= self._det_scale
+        a -= self._det_shift
+        pm = self.det.run(None, {"x": np.ascontiguousarray(a.transpose(2, 0, 1)[None])})[0][0, 0]
         return pm, nw, nh
 
     def _boxes(self, pm, thr=0.3, box_thr=0.6, unclip=1.5):
@@ -140,17 +152,11 @@ class PPOcr:
             out.append((max(0, xmin - d), max(0, ymin - d), min(W, xmax + 1 + d), min(H, ymax + 1 + d)))
         return out
 
-    def _recognize(self, crop):
-        np = self.np
-        from PIL import Image
-        w, h = crop.size
-        nw = max(8, min(int(np.ceil(48 * w / h)), 3200))
-        a = (np.asarray(crop.resize((nw, 48), Image.BILINEAR), dtype=np.float32) / 255.0 - 0.5) / 0.5
-        lg = self.rec.run(None, {"x": a.transpose(2, 0, 1)[None].astype(np.float32)})[0][0]
+    def _decode(self, lg):
         sub = lg[:, self.allowed]
         k = sub.argmax(1)
         idx = self.allowed[k]
-        pr = sub.max(1)
+        pr = sub[range(len(k)), k]
         text, conf, prev = [], [], -1
         for i, c in enumerate(idx):
             if c != 0 and c != prev:
@@ -159,16 +165,77 @@ class PPOcr:
             prev = c
         return "".join(text), (sum(conf) / len(conf) if conf else 0.0)
 
-    def run(self, img):
+    def _recognize(self, crop):
+        np = self.np
+        from PIL import Image
+        w, h = crop.size
+        nw = max(8, min(int(np.ceil(48 * w / h)), 3200))
+        a = np.array(crop.resize((nw, 48), Image.BILINEAR), dtype=np.float32)
+        a *= (2.0 / 255.0)
+        a -= 1.0
+        lg = self.rec.run(None, {"x": np.ascontiguousarray(a.transpose(2, 0, 1)[None])})[0][0]
+        return self._decode(lg)
+
+    def _recognize_batch(self, items):
+        """按宽度分桶批量识别（最多 16 条一批），显著减少 ONNX 调用开销；若模型不支持动态 batch 自动回退单条。"""
+        if not items:
+            return []
+        if not self._batch_ok or len(items) == 1:
+            return [(box, *self._recognize(crop)) for box, crop, _ in items]
+        np = self.np
+        from PIL import Image
+        ordered = sorted(range(len(items)), key=lambda i: items[i][2])
+        results = [None] * len(items)
+        pos = 0
+        while pos < len(ordered):
+            base_nw = items[ordered[pos]][2]
+            grp = [ordered[pos]]
+            pos += 1
+            while pos < len(ordered) and len(grp) < 16:
+                nw_i = items[ordered[pos]][2]
+                if nw_i > base_nw * 1.4 and nw_i - base_nw > 64:
+                    break
+                grp.append(ordered[pos])
+                pos += 1
+            max_w = items[grp[-1]][2]
+            batch = np.zeros((len(grp), 3, 48, max_w), dtype=np.float32)
+            for bi, idx in enumerate(grp):
+                _, crop, nw = items[idx]
+                a = np.array(crop.resize((nw, 48), Image.BILINEAR), dtype=np.float32)
+                a *= (2.0 / 255.0)
+                a -= 1.0
+                batch[bi, :, :, :nw] = a.transpose(2, 0, 1)
+            try:
+                lgs = self.rec.run(None, {"x": batch})[0]
+            except Exception:
+                self._batch_ok = False
+                for idx in ordered[pos - len(grp):]:
+                    box, crop, _ = items[idx]
+                    results[idx] = (box, *self._recognize(crop))
+                continue
+            T = lgs.shape[1]
+            for bi, idx in enumerate(grp):
+                box, _, nw = items[idx]
+                valid_t = max(1, int(np.ceil(T * nw / max_w)))
+                text, conf = self._decode(lgs[bi, :valid_t])
+                results[idx] = (box, text, conf)
+        return results
+
+    def run(self, img, long_side=DET_LONG_SIDE):
         """返回 [{x0,y0,x1,y1,text,conf}]，坐标是传入图片的像素。"""
-        pm, nw, nh = self._detect(img)
+        pm, nw, nh = self._detect(img, long_side=long_side)
         sx, sy = img.size[0] / nw, img.size[1] / nh
-        lines = []
+        items = []
         for x0, y0, x1, y1 in self._boxes(pm):
             X0, Y0, X1, Y1 = int(x0 * sx), int(y0 * sy), int(x1 * sx), int(y1 * sy)
             if X1 - X0 < 2 or Y1 - Y0 < 2:
                 continue
-            text, conf = self._recognize(img.crop((X0, Y0, X1, Y1)))
+            crop = img.crop((X0, Y0, X1, Y1))
+            w, h = crop.size
+            cnw = max(8, min(int(self.np.ceil(48 * w / h)), 3200))
+            items.append(((X0, Y0, X1, Y1), crop, cnw))
+        lines = []
+        for (X0, Y0, X1, Y1), text, conf in self._recognize_batch(items):
             if text.strip():
                 lines.append({"x0": X0, "y0": Y0, "x1": X1, "y1": Y1, "text": text, "conf": round(conf, 4)})
         return lines
@@ -319,17 +386,68 @@ def parse_tsv(text):
 
 def run_tesseract(exe, png_path, langs, timeout=300):
     import subprocess
-    cmd = [exe, png_path, "stdout", "-l", langs, "--psm", "6", "--tessdata-dir", tessdata_dir(), "tsv"]
-    r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_tess_env(),
-                       creationflags=0x08000000 if os.name == "nt" else 0)
-    if r.returncode != 0:
-        raise RuntimeError("tesseract 返回 %d：%s" % (r.returncode, r.stderr.decode("utf-8", "replace")[:200]))
-    return parse_tsv(r.stdout.decode("utf-8", "replace"))
+    def _try(img_path, psm):
+        cmd = [exe, img_path, "stdout", "-l", langs, "--psm", psm, "--tessdata-dir", tessdata_dir(), "-c", "tessedit_create_tsv=1"]
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_tess_env(),
+                           creationflags=0x08000000 if os.name == "nt" else 0)
+        if r.returncode != 0:
+            raise RuntimeError("tesseract 返回 %d：%s" % (r.returncode, r.stderr.decode("utf-8", "replace")[:200]))
+        txt = r.stdout.decode("utf-8", "replace")
+        if txt.strip() and not txt.lstrip().startswith("level\t"):
+            raise RuntimeError("tesseract 未输出 TSV 格式：%s" % (r.stderr.decode("utf-8", "replace")[:160] or txt[:120]))
+        return parse_tsv(txt)
+
+    for psm in ("6", "3", "11"):
+        words = _try(png_path, psm)
+        if words:
+            return words
+    # 若原图未识别出任何词（常见于底色偏灰、对比度低或密集表格），做一次灰度自动对比度增强后重试
+    try:
+        from PIL import Image, ImageOps
+        enh_path = png_path + ".enh.bmp"
+        with Image.open(png_path) as im:
+            g = im if im.mode == "L" else im.convert("L")
+            ImageOps.autocontrast(g, cutoff=1).save(enh_path)
+        try:
+            for psm in ("6", "3"):
+                words = _try(enh_path, psm)
+                if words:
+                    return words
+        finally:
+            try:
+                os.remove(enh_path)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return []
 
 
 # ------------------------------------------------------------------ PDF
 def count_hanzi(lines):
     return sum(len(re.findall(r"[\u3400-\u9fff]", l["text"])) for l in lines)
+
+
+def _tess_uncertain(words, nchars):
+    """判断 Tesseract 结果是否存在不确定（为空、词数过少、平均置信度偏低或低置信词占比高）。"""
+    if not words:
+        return True, "0 词"
+    confs = [w["conf"] for w in words if w.get("conf", -1) >= 0]
+    if not confs:
+        return True, "无置信度"
+    avg = sum(confs) / len(confs)
+    low60 = sum(1 for c in confs if c < 60)
+    low_ratio = low60 / len(confs)
+    # 电子版已有精确文字层，仅当 Tesseract 明显异常时才补跑 PP-OCRv5
+    if nchars >= 20:
+        if len(words) < 15 or avg < 70:
+            return True, "词数=%d 平均置信度=%.1f%%" % (len(words), avg)
+        return False, "平均置信度=%.1f%%" % avg
+    # 扫描版：平均置信度 < 82 或低置信词(<60)超过 8% 或词数太少，均触发 PP-OCRv5 复核
+    if len(words) < 15 or avg < 82 or low_ratio > 0.08:
+        return True, "词数=%d 平均=%.1f%% 低置信=%.0f%%" % (len(words), avg, low_ratio * 100)
+    return False, "平均=%.1f%% 低置信=%.0f%%" % (avg, low_ratio * 100)
+
 
 
 def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
@@ -338,76 +456,118 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
     say = progress or (lambda *a, **k: None)
     doc = pdfium.PdfDocument(pdf_source)
     n = len(doc)
-    log("\n=== %s（%d 页）===" % (display_name, n))
+    only_pages = args.get("only_pages")
+    pp_only = bool(args.get("pp_only"))
+    log("\n=== %s（%d 页%s）===" % (display_name, n, ("，指定页=%s" % sorted(only_pages)) if only_pages else ""))
     pages = {}
     tmpdir = tempfile.mkdtemp(prefix="scanocr_", dir=safe_tmp_root())
-    pool = ThreadPoolExecutor(max_workers=max(1, args["tess_workers"])) if tess_exe and not args["no_tess"] else None
+    pool = ThreadPoolExecutor(max_workers=max(1, args["tess_workers"])) if (tess_exe and not args["no_tess"] and not pp_only) else None
     futures = {}
+    pp_tasks = []
     t_all = time.time()
+    has_chi = os.path.isfile(os.path.join(TESSDATA, "chi_sim.traineddata"))
+    meta = {}
     try:
         for i in range(n):
             pno = i + 1
+            if only_pages and pno not in only_pages:
+                continue
             page = doc[i]
             wpt, hpt = page.get_size()
             try:
-                nchars = len((page.get_textpage().get_text_range() or "").strip())
+                page_text = (page.get_textpage().get_text_range() or "").strip()
             except Exception:
-                nchars = 0
+                page_text = ""
+            nchars = len(page_text)
             if nchars >= 20 and not args["all"]:
                 log("第 %d 页：有文字层（%d 字），跳过（要强制识别请加 --all）" % (pno, nchars))
                 say(page=pno, total=n, msg="第 %d/%d 页有文字层，跳过" % (pno, n))
                 continue
-            say(page=pno, total=n, msg="第 %d/%d 页：PP-OCRv5 识别中…" % (pno, n))
-            scale = DPI / 72.0
+            page_dpi = 220 if nchars >= 20 else DPI
+            scale = page_dpi / 72.0
             img = page.render(scale=scale).to_pil().convert("RGB")
+            text_has_chi = bool(re.search(r"[\u3400-\u9fff]", page_text))
+            langs = "ita+eng+chi_sim" if (has_chi and text_has_chi) else "ita+eng"
             entry = {"wpt": round(wpt, 2), "hpt": round(hpt, 2), "w": img.size[0], "h": img.size[1],
-                     "k": scale * max(wpt, hpt) / 842.0, "pp": None, "tess": None, "tessLang": "",
-                     "ppErr": None, "tessErr": None}
-            t0 = time.time()
-            try:
-                entry["pp"] = pp.run(img)
-                entry["ppMs"] = int((time.time() - t0) * 1000)
-            except Exception as e:
-                entry["ppErr"] = ("PP-OCRv5 出错：%s" % e)[:200]
-            langs = "ita+eng+chi_sim" if entry["pp"] and count_hanzi(entry["pp"]) >= 3 else "ita+eng"
-            entry["tessLang"] = langs
+                     "k": scale * max(wpt, hpt) / 842.0, "pp": None, "tess": None, "tessLang": langs,
+                     "ppErr": None, "tessErr": None, "ppSkipped": False}
+            pages[str(pno)] = entry
+            bmp = os.path.join(tmpdir, "p%d.bmp" % pno)
+            img.convert("L").save(bmp)
+            img.close()
+            meta[pno] = (bmp, nchars)
             if pool is not None:
-                png = os.path.join(tmpdir, "p%d.png" % pno)
-                img.save(png, compress_level=1)
+                say(page=pno, total=n, msg="第 %d/%d 页：Tesseract 多线程识别中…" % (pno, n))
 
-                def job(png=png, langs=langs):
+                def job(img_path=bmp, langs=langs):
                     t1 = time.time()
                     try:
-                        return run_tesseract(tess_exe, png, langs), int((time.time() - t1) * 1000), None
+                        return run_tesseract(tess_exe, img_path, langs), int((time.time() - t1) * 1000), None
                     except Exception as e:
                         return None, int((time.time() - t1) * 1000), ("Tesseract 出错：%s" % e)[:200]
-                    finally:
-                        try:
-                            os.remove(png)
-                        except OSError:
-                            pass
                 futures[pno] = pool.submit(job)
             else:
-                entry["tessErr"] = "按参数 --no-tess 关闭了" if args["no_tess"] else "没找到 tesseract\\tesseract.exe（请先运行 安装.bat）"
-            pages[str(pno)] = entry
-            img.close()
-            log("第 %d 页：PP-OCRv5 %s，%d 行 %s" % (pno, ("%.1f 秒" % (entry.get("ppMs", 0) / 1000)) if entry["pp"] is not None else "失败",
-                                              len(entry["pp"] or []), ("；Tesseract 已排队（%s）" % langs) if pno in futures else ""))
+                if not pp_only:
+                    entry["tessErr"] = "按参数 --no-tess 关闭了" if args["no_tess"] else "没找到 tesseract\\tesseract.exe（请先运行 安装.bat）"
+                pp_tasks.append((pno, bmp, nchars))
+
         done = 0
         for pno, fu in futures.items():
-            say(page=pno, total=n, msg="等 Tesseract 完成（%d/%d）…" % (done + 1, len(futures)))
+            say(page=pno, total=n, msg="Tesseract 完成 %d/%d，评估置信度…" % (done + 1, len(futures)))
             words, ms, err = fu.result()
             done += 1
             e = pages[str(pno)]
             e["tess"], e["tessMs"], e["tessErr"] = words, ms, err
-            log("第 %d 页：Tesseract %s，%d 个词" % (pno, ("%.1f 秒" % (ms / 1000)) if words is not None else "失败：" + str(err), len(words or [])))
+            bmp, nchars = meta[pno]
+            uncertain, reason = _tess_uncertain(words, nchars)
+            if not uncertain and not args.get("force_pp"):
+                e["ppSkipped"] = True
+                try:
+                    os.remove(bmp)
+                except OSError:
+                    pass
+                log("第 %d 页：Tesseract %.1f 秒，%d 词（%s，置信充足，跳过 PP-OCRv5）" % (pno, ms / 1000, len(words or []), reason))
+            else:
+                log("第 %d 页：Tesseract %s，%d 词（%s），加入 PP-OCRv5 复核队列…" % (
+                    pno, ("%.1f 秒" % (ms / 1000)) if words is not None else "失败：" + str(err), len(words or []), reason))
+                pp_tasks.append((pno, bmp, nchars))
+
+        if pp_tasks:
+            from PIL import Image
+            pp_workers = min(2, len(pp_tasks))
+
+            def _run_pp_one(item):
+                pno, bmp, nchars = item
+                e = pages[str(pno)]
+                t0 = time.time()
+                try:
+                    with Image.open(bmp) as im:
+                        rgb = im.convert("RGB")
+                        e["pp"] = pp.run(rgb, long_side=960 if nchars >= 20 else DET_LONG_SIDE)
+                    e["ppMs"] = int((time.time() - t0) * 1000)
+                    log("第 %d 页：PP-OCRv5 %.1f 秒，%d 行" % (pno, e["ppMs"] / 1000, len(e["pp"] or [])))
+                except Exception as ex:
+                    e["ppErr"] = ("PP-OCRv5 出错：%s" % ex)[:200]
+                finally:
+                    try:
+                        os.remove(bmp)
+                    except OSError:
+                        pass
+
+            say(page=pp_tasks[0][0], total=n, msg="PP-OCRv5 并行复核 %d 页中…" % len(pp_tasks))
+            if pp_workers == 1:
+                _run_pp_one(pp_tasks[0])
+            else:
+                with ThreadPoolExecutor(max_workers=pp_workers) as pp_pool:
+                    list(pp_pool.map(_run_pp_one, pp_tasks))
     finally:
         if pool:
             pool.shutdown(wait=True)
         shutil.rmtree(tmpdir, ignore_errors=True)
         doc.close()
+    pp_label = getattr(pp, "model_tag", "PP-OCRv5")
     pack = {"version": PACK_VERSION, "source": display_name, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "engines": {"pp": "PP-OCRv5 mobile（本机 onnxruntime，CPU）",
+            "engines": {"pp": "PP-OCRv5（%s，本机 onnxruntime CPU）" % pp_label,
                         "tess": tess_version(tess_exe) if tess_exe and not args["no_tess"] else None},
             "pages": pages}
     ok_pp = sum(1 for e in pages.values() if e["pp"] is not None)
@@ -452,7 +612,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 state["tess_checked"] = True
             return state["pp"], state["tess"]
 
-    def run_job(jid, data, name, force_all):
+    def run_job(jid, data, name, force_all, force_pp=False, pp_only=False, only_pages=None):
         job = jobs[jid]
         try:
             with run_lock:
@@ -460,6 +620,9 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 pp, tess = get_engines()
                 a = dict(args)
                 a["all"] = force_all
+                a["force_pp"] = force_pp
+                a["pp_only"] = pp_only
+                a["only_pages"] = only_pages
                 job["pack"] = build_pack(data, name, a, pp, tess,
                                          progress=lambda **k: job.update({"msg": k.get("msg", ""), "page": k.get("page"), "total": k.get("total")}))
             job["state"] = "done"
@@ -517,8 +680,9 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 exe = find_tesseract() if not args["no_tess"] else None
                 return self._json(200, {"ok": True, "app": "scan_ocr", "version": PACK_VERSION,
                                         "tesseract": bool(exe), "tessVersion": tess_version(exe) if exe else None,
-                                        "models": all(os.path.isfile(os.path.join(MODELS, f)) for f in
-                                                      ("PP-OCRv5_mobile_det_infer.onnx", "PP-OCRv5_mobile_rec_infer.onnx", "ppocrv5_dict.txt"))})
+                                        "models": (os.path.isfile(os.path.join(MODELS, "ppocrv5_dict.txt")) and
+                                                  any(os.path.isfile(os.path.join(MODELS, f)) for f in ("PP-OCRv5_server_det_infer.onnx", "PP-OCRv5_mobile_det_infer.onnx")) and
+                                                  any(os.path.isfile(os.path.join(MODELS, f)) for f in ("PP-OCRv5_server_rec_infer.onnx", "PP-OCRv5_mobile_rec_infer.onnx")))})
             if u.path.startswith("/job/"):
                 with jobs_lock:
                     j = jobs.get(u.path[5:])
@@ -559,11 +723,55 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
             if not self._origin_ok():
                 return self._json(403, {"error": "只接受本机网页的请求"})
             u = urlparse(self.path)
+            if u.path == "/crop_ocr":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = 0
+                if n <= 0 or n > 20 * 1024 * 1024:
+                    return self._json(400, {"error": "截图为空或过大"})
+                img_bytes = self.rfile.read(n)
+                try:
+                    import io
+                    from PIL import Image, ImageOps, ImageFilter
+                    pp, tess = get_engines()
+                    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                    # 锐化并做对比度增强，专门针对模糊小字与条码
+                    enh = ImageOps.autocontrast(im.convert("L"), cutoff=1).filter(ImageFilter.SHARPEN)
+                    pp_lines = pp.run(enh.convert("RGB"), long_side=max(960, max(im.size)))
+                    pp_lines_sorted = sorted(pp_lines, key=lambda x: x["x0"])
+                    pp_text = " ".join(l["text"] for l in pp_lines_sorted)
+                    tess_text = ""
+                    if tess:
+                        with tempfile.TemporaryDirectory(prefix="cropocr_", dir=safe_tmp_root()) as td:
+                            bmp = os.path.join(td, "crop.bmp")
+                            enh.save(bmp)
+                            words = []
+                            for psm in ("7", "6", "11"):
+                                try:
+                                    import subprocess
+                                    cmd = [tess, bmp, "stdout", "-l", "ita+eng", "--psm", psm, "--tessdata-dir", tessdata_dir(), "-c", "tessedit_create_tsv=1"]
+                                    r = subprocess.run(cmd, capture_output=True, timeout=30, env=_tess_env(),
+                                                       creationflags=0x08000000 if os.name == "nt" else 0)
+                                    if r.returncode == 0:
+                                        words = parse_tsv(r.stdout.decode("utf-8", "replace"))
+                                        if words:
+                                            break
+                                except Exception:
+                                    pass
+                            tess_text = " ".join(w["text"] for w in sorted(words, key=lambda x: x["x0"]))
+                    return self._json(200, {"ppText": pp_text, "tessText": tess_text})
+                except Exception as e:
+                    return self._json(500, {"error": ("重扫失败：%s" % e)[:200]})
             if u.path != "/ocr":
                 return self._json(404, {"error": "没有这个地址"})
             q = parse_qs(u.query)
             name = (q.get("name") or ["scan.pdf"])[0]
-            force_all = (q.get("all") or ["0"])[0] == "1"
+            force_all = (q.get("all") or ["0"])[0] in ("1", "true")
+            force_pp = (q.get("force_pp") or ["0"])[0] in ("1", "true")
+            pp_only = (q.get("pp_only") or ["0"])[0] in ("1", "true")
+            pages_raw = (q.get("pages") or [""])[0]
+            only_pages = {int(x) for x in pages_raw.split(",") if x.strip().isdigit()} or None
             try:
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -579,7 +787,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 # 只留最近 6 个任务，免得结果占内存
                 for old in list(jobs)[:-6]:
                     jobs.pop(old, None)
-            threading.Thread(target=run_job, args=(jid, data, name, force_all), daemon=True).start()
+            threading.Thread(target=run_job, args=(jid, data, name, force_all, force_pp, pp_only, only_pages), daemon=True).start()
             self._json(200, {"job": jid})
 
     srv = None
@@ -650,7 +858,7 @@ def check_env():
 
 
 def main(argv):
-    args = {"all": False, "no_tess": False, "tess_workers": 2, "pp_threads": max(2, (os.cpu_count() or 4) - 1), "check": False,
+    args = {"all": False, "no_tess": False, "tess_workers": min(4, max(2, os.cpu_count() or 2)), "pp_threads": max(2, (os.cpu_count() or 4) - 1), "check": False,
             "serve": False, "open": False, "port": 8765, "host": "127.0.0.1", "any_origin": False}
     files = []
     it = iter(argv)
