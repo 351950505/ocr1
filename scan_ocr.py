@@ -49,6 +49,153 @@ def _is_gb2312_hanzi(ch):
     return len(b) == 2 and 0xB0 <= b[0] <= 0xF7
 
 
+
+def deskew_gray(gray):
+    """用 4 倍下采样投影方差快速检测微小倾斜（±4°），仅在偏斜 >= 0.4° 时旋转纠偏。"""
+    import numpy as np
+    from PIL import Image
+    H, W = gray.shape
+    thr = min(200, max(120, int(np.percentile(gray[::4, ::4], 92)) - 35))
+    d4 = (gray[::4, ::4] < thr).astype(np.uint8) * 255
+    im4 = Image.fromarray(d4)
+    best_a, best_v = 0.0, float(np.var(d4.sum(axis=1)))
+    for a in (-4.0, -3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0):
+        r = np.asarray(im4.rotate(a, resample=Image.BILINEAR, fillcolor=0))
+        v = float(np.var(r.sum(axis=1)))
+        if v > best_v:
+            best_v, best_a = v, a
+    if abs(best_a) >= 0.4:
+        for da in (-0.3, -0.15, 0.15, 0.3):
+            a = best_a + da
+            r = np.asarray(im4.rotate(a, resample=Image.BILINEAR, fillcolor=0))
+            v = float(np.var(r.sum(axis=1)))
+            if v > best_v:
+                best_v, best_a = v, a
+    if abs(best_a) < 0.4:
+        return gray, 0.0
+    bg_val = int(np.percentile(gray[::4, ::4], 95))
+    rot = Image.fromarray(gray).rotate(best_a, resample=Image.BICUBIC, fillcolor=bg_val)
+    return np.asarray(rot), best_a
+
+
+def detect_table_and_clean(gray):
+    """用纯 numpy 轻量检测横竖表格线：擦除框线（保留交叉笔画）并提取主表格单元格。"""
+    import numpy as np
+    H, W = gray.shape
+    thr = min(200, max(120, int(np.percentile(gray[::4, ::4], 92)) - 35))
+    # 2x 下采样检测长横线/竖线，速度提升 4 倍且几乎不占 CPU
+    g2 = gray[::2, ::2]
+    d2 = g2 < thr
+    h2, w2 = d2.shape
+
+    lh = max(40, w2 // 12)
+    cs_h = np.cumsum(d2.astype(np.int32), axis=1)
+    cs_h = np.pad(cs_h, ((0, 0), (1, 0)), mode="constant")
+    run_h = (cs_h[:, lh:] - cs_h[:, :-lh]) >= int(lh * 0.90)
+    h_rows = np.where(run_h.any(axis=1))[0]
+
+    lv = max(30, h2 // 16)
+    cs_v = np.cumsum(d2.astype(np.int32), axis=0)
+    cs_v = np.pad(cs_v, ((1, 0), (0, 0)), mode="constant")
+    run_v = (cs_v[lv:, :] - cs_v[:-lv, :]) >= int(lv * 0.90)
+    v_cols = np.where(run_v.any(axis=0))[0]
+
+    def _group_idx(idx):
+        if len(idx) == 0:
+            return []
+        groups = []
+        s = prev = int(idx[0])
+        for v in idx[1:]:
+            v = int(v)
+            if v <= prev + 2:
+                prev = v
+            else:
+                groups.append((s, prev))
+                s = prev = v
+        groups.append((s, prev))
+        return groups
+
+    h_groups = _group_idx(h_rows)
+    v_groups = _group_idx(v_cols)
+    if not h_groups and not v_groups:
+        return gray, [], None, thr, [], []
+
+    clean = gray.copy()
+    bg_val = int(np.percentile(gray[::4, ::4], 95))
+    dark = gray < thr
+
+    h_centers = []
+    for y0_2, y1_2 in h_groups:
+        xs = np.where(run_h[y0_2:y1_2 + 1].any(axis=0))[0]
+        if len(xs) == 0:
+            continue
+        x_start = max(0, int(xs[0]) * 2 - 2)
+        x_end = min(W - 1, (int(xs[-1]) + lh) * 2 + 2)
+        ye0, ye1 = max(0, y0_2 * 2 - 2), min(H - 1, y1_2 * 2 + 3)
+        has_dark = dark[ye0:ye1 + 1, :].any(axis=0)
+        above = dark[max(0, ye0 - 2)] if ye0 >= 2 else np.zeros(W, dtype=bool)
+        below = dark[min(H - 1, ye1 + 2)] if ye1 + 2 < H else np.zeros(W, dtype=bool)
+        keep_stroke = above & below
+        seg = np.zeros(W, dtype=bool)
+        seg[x_start:x_end + 1] = True
+        erase_cols = seg & has_dark & (~keep_stroke)
+        clean[ye0:ye1 + 1, erase_cols] = bg_val
+        h_centers.append(((ye0 + ye1) // 2, x_start, x_end))
+
+    v_centers = []
+    for x0_2, x1_2 in v_groups:
+        ys = np.where(run_v[:, x0_2:x1_2 + 1].any(axis=1))[0]
+        if len(ys) == 0:
+            continue
+        y_start = max(0, int(ys[0]) * 2 - 2)
+        y_end = min(H - 1, (int(ys[-1]) + lv) * 2 + 2)
+        xe0, xe1 = max(0, x0_2 * 2 - 2), min(W - 1, x1_2 * 2 + 3)
+        has_dark = dark[:, xe0:xe1 + 1].any(axis=1)
+        left = dark[:, max(0, xe0 - 2)] if xe0 >= 2 else np.zeros(H, dtype=bool)
+        right = dark[:, min(W - 1, xe1 + 2)] if xe1 + 2 < W else np.zeros(H, dtype=bool)
+        keep_stroke = left & right
+        seg = np.zeros(H, dtype=bool)
+        seg[y_start:y_end + 1] = True
+        erase_rows = seg & has_dark & (~keep_stroke)
+        clean[erase_rows, xe0:xe1 + 1] = bg_val
+        v_centers.append(((xe0 + xe1) // 2, y_start, y_end))
+
+    cells = []
+    table_box = None
+    if len(h_centers) >= 4 and len(v_centers) >= 3:
+        v_spans = sorted(v_centers, key=lambda v: v[2] - v[1], reverse=True)
+        max_vh = v_spans[0][2] - v_spans[0][1]
+        main_vs = sorted([v for v in v_centers if (v[2] - v[1]) >= max(lv * 2, max_vh * 0.55)], key=lambda v: v[0])
+        if len(main_vs) >= 4:
+            tx0, tx1 = main_vs[0][0], main_vs[-1][0]
+            ty0 = min(v[1] for v in main_vs)
+            ty1 = max(v[2] for v in main_vs)
+            main_hs = sorted(
+                [h for h in h_centers if h[0] >= ty0 - 10 and h[0] <= ty1 + 10 and (h[2] - h[1]) >= (tx1 - tx0) * 0.5],
+                key=lambda h: h[0]
+            )
+            row_heights = [main_hs[r + 1][0] - main_hs[r][0] for r in range(len(main_hs) - 1)]
+            med_rh = sorted(row_heights)[len(row_heights) // 2] if row_heights else H
+            if len(main_hs) >= 5 and med_rh < H * 0.12:
+                ys = [h[0] for h in main_hs]
+                xs = [v[0] for v in main_vs]
+                table_box = (tx0, ys[0], tx1, ys[-1])
+                for r in range(len(ys) - 1):
+                    cy0, cy1 = ys[r] + 3, ys[r + 1] - 3
+                    if cy1 - cy0 < 12:
+                        continue
+                    for c in range(len(xs) - 1):
+                        cx0, cx1 = xs[c] + 3, xs[c + 1] - 3
+                        if cx1 - cx0 < 12:
+                            continue
+                        sub = clean[cy0:cy1, cx0:cx1]
+                        if sub.min() < thr:
+                            cells.append((cx0, cy0, cx1, cy1))
+    col_xs = [v[0] for v in main_vs] if table_box else []
+    row_ys = [h[0] for h in main_hs] if table_box else []
+    return clean, cells, table_box, thr, col_xs, row_ys
+
+
 class PPOcr:
     """PP-OCRv5 mobile（检测 + 识别），识别字典只放行：英语/数字/符号、意大利语带重音字母、GB2312 简体汉字、常用中文标点。"""
 
@@ -240,6 +387,70 @@ class PPOcr:
                 lines.append({"x0": X0, "y0": Y0, "x1": X1, "y1": Y1, "text": text, "conf": round(conf, 4)})
         return lines
 
+    def run_with_table(self, rgb, gray_clean, cells, table_box, thr, long_side=DET_LONG_SIDE):
+        """表内按单元格切分文本行并批量识别（免检测），表外区域走常规检测识别。"""
+        if not cells or not table_box:
+            return self.run(rgb, long_side=long_side)
+        np = self.np
+        lines = []
+        W, H = rgb.size
+        tx0, ty0, tx1, ty1 = table_box
+        # 表外区域（表头上方、页脚下方）仍走常规 det+rec
+        if ty0 > 24:
+            for ln in self.run(rgb.crop((0, 0, W, min(H, ty0 + 4))), long_side=long_side):
+                lines.append(ln)
+        if ty1 < H - 24:
+            y_off = max(0, ty1 - 4)
+            for ln in self.run(rgb.crop((0, y_off, W, H)), long_side=long_side):
+                ln["y0"] += y_off
+                ln["y1"] += y_off
+                lines.append(ln)
+        # 表内：按非空单元格切出紧凑文本行，统一进 _recognize_batch
+        items = []
+        for cx0, cy0, cx1, cy1 in cells:
+            if (cx1 - cx0) > W * 0.45 or (cy1 - cy0) > H * 0.20:
+                for ln in self.run(rgb.crop((cx0, cy0, cx1, cy1)), long_side=long_side):
+                    ln["x0"] += cx0; ln["x1"] += cx0
+                    ln["y0"] += cy0; ln["y1"] += cy0
+                    lines.append(ln)
+                continue
+            sub = gray_clean[cy0:cy1, cx0:cx1] < thr
+            row_has = sub.any(axis=1)
+            ys = np.where(row_has)[0]
+            if len(ys) == 0:
+                continue
+            # 切分同一格内的多行文字（垂直间隔 >= 3px）
+            bands = []
+            s = prev = int(ys[0])
+            for v in ys[1:]:
+                v = int(v)
+                if v <= prev + 3:
+                    prev = v
+                else:
+                    bands.append((s, prev))
+                    s = prev = v
+            bands.append((s, prev))
+            for by0, by1 in bands:
+                if by1 - by0 < 4:
+                    continue
+                xs = np.where(sub[by0:by1 + 1, :].any(axis=0))[0]
+                if len(xs) == 0:
+                    continue
+                lx0 = max(0, cx0 + int(xs[0]) - 3)
+                lx1 = min(W, cx0 + int(xs[-1]) + 4)
+                ly0 = max(0, cy0 + by0 - 2)
+                ly1 = min(H, cy0 + by1 + 3)
+                if lx1 - lx0 < 4 or ly1 - ly0 < 6:
+                    continue
+                crop = rgb.crop((lx0, ly0, lx1, ly1))
+                cw, ch = crop.size
+                cnw = max(8, min(int(np.ceil(48 * cw / ch)), 3200))
+                items.append(((lx0, ly0, lx1, ly1), crop, cnw))
+        for (X0, Y0, X1, Y1), text, conf in self._recognize_batch(items):
+            if text.strip():
+                lines.append({"x0": X0, "y0": Y0, "x1": X1, "y1": Y1, "text": text, "conf": round(conf, 4)})
+        return lines
+
 
 # ------------------------------------------------------------------ Tesseract（原生程序）
 def find_tesseract():
@@ -346,7 +557,7 @@ def tess_version(exe):
         return _VER_CACHE[exe]
     try:
         r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30, env=_tess_env(),
-                           creationflags=0x08000000 if os.name == "nt" else 0)
+                           creationflags=0x08004000 if os.name == "nt" else 0)
         v = (r.stdout or r.stderr).splitlines()[0].strip()
     except Exception as e:
         v = "无法运行：" + str(e)[:80]
@@ -359,7 +570,7 @@ def tess_langs(exe):
     import subprocess
     try:
         r = subprocess.run([exe, "--list-langs", "--tessdata-dir", tessdata_dir()], capture_output=True, text=True, timeout=30,
-                           env=_tess_env(), creationflags=0x08000000 if os.name == "nt" else 0)
+                           env=_tess_env(), creationflags=0x08004000 if os.name == "nt" else 0)
         return [x.strip() for x in (r.stdout or "").splitlines()[1:] if x.strip()]
     except Exception:
         return []
@@ -389,7 +600,7 @@ def run_tesseract(exe, png_path, langs, timeout=300):
     def _try(img_path, psm):
         cmd = [exe, img_path, "stdout", "-l", langs, "--psm", psm, "--tessdata-dir", tessdata_dir(), "-c", "tessedit_create_tsv=1"]
         r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_tess_env(),
-                           creationflags=0x08000000 if os.name == "nt" else 0)
+                           creationflags=0x08004000 if os.name == "nt" else 0)
         if r.returncode != 0:
             raise RuntimeError("tesseract 返回 %d：%s" % (r.returncode, r.stderr.decode("utf-8", "replace")[:200]))
         txt = r.stdout.decode("utf-8", "replace")
@@ -421,6 +632,110 @@ def run_tesseract(exe, png_path, langs, timeout=300):
     except Exception:
         pass
     return []
+
+
+def _tess_refine_numeric_cells(exe, clean_arr, cells, col_xs, words, langs, tmpdir, pno):
+    """对表格内数值/条码列中的低置信度或异常单元格，拼接成单张白名单条带做一次高精度重扫。"""
+    import numpy as np
+    from PIL import Image
+    if not cells or len(col_xs) < 2 or not words:
+        return words
+    # 统计每列词的纯数字/符号占比，识别数值/条码列
+    col_stats = [[0, 0] for _ in range(len(col_xs) - 1)]
+    num_re = re.compile(r"^[0-9.,+%\-/]+$")
+    for w in words:
+        cx = (w["x0"] + w["x1"]) * 0.5
+        for ci in range(len(col_xs) - 1):
+            if col_xs[ci] <= cx <= col_xs[ci + 1]:
+                col_stats[ci][0] += 1
+                if num_re.match(w["text"]):
+                    col_stats[ci][1] += 1
+                break
+    num_cols = {ci for ci, (tot, numc) in enumerate(col_stats) if tot >= 3 and numc / tot >= 0.6}
+    if not num_cols:
+        return words
+
+    # 找出属于数值列且有低置信度/非数字字符/漏词的单元格
+    bad_cells = []
+    for cx0, cy0, cx1, cy1 in cells:
+        ccx = (cx0 + cx1) * 0.5
+        ci = -1
+        for k in range(len(col_xs) - 1):
+            if col_xs[k] <= ccx <= col_xs[k + 1]:
+                ci = k
+                break
+        if ci not in num_cols:
+            continue
+        in_cell = [w for w in words if cx0 - 2 <= (w["x0"] + w["x1"]) * 0.5 <= cx1 + 2 and cy0 - 2 <= (w["y0"] + w["y1"]) * 0.5 <= cy1 + 2]
+        if not in_cell or any(w.get("conf", 0) < 75 or not num_re.match(w["text"]) for w in in_cell):
+            bad_cells.append((cx0, cy0, cx1, cy1, in_cell))
+    if not bad_cells or len(bad_cells) > 220:
+        return words
+
+    # 拼成一张竖向条带（间隔 24px），仅调用 1 次 tesseract
+    pad = 24
+    max_w = max(c[2] - c[0] for c in bad_cells) + 40
+    total_h = sum(c[3] - c[1] + pad for c in bad_cells) + pad
+    strip = np.full((total_h, max_w), 255, dtype=np.uint8)
+    slots = []
+    cur_y = pad
+    for cx0, cy0, cx1, cy1, in_cell in bad_cells:
+        cw, ch = cx1 - cx0, cy1 - cy0
+        strip[cur_y:cur_y + ch, 20:20 + cw] = clean_arr[cy0:cy1, cx0:cx1]
+        slots.append((cx0, cy0, cx1, cy1, cur_y, cur_y + ch, in_cell))
+        cur_y += ch + pad
+
+    strip_path = os.path.join(tmpdir, "p%d_num.bmp" % pno)
+    Image.fromarray(strip).save(strip_path)
+    try:
+        import subprocess, csv, io
+        cmd = [exe, strip_path, "stdout", "-l", "eng", "--psm", "6",
+               "-c", "tessedit_create_tsv=1",
+               "-c", "tessedit_char_whitelist=0123456789.,+-%/"]
+        kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace",
+              "timeout": 60, "env": _tess_env()}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08004000
+        r = subprocess.run(cmd, **kw)
+        if r.returncode != 0:
+            return words
+        new_words = []
+        reader = csv.DictReader(io.StringIO(r.stdout), delimiter="\t")
+        for row in reader:
+            t = (row.get("text") or "").strip()
+            if not t:
+                continue
+            try:
+                conf = float(row.get("conf", -1))
+                x0 = int(row.get("left", 0))
+                y0 = int(row.get("top", 0))
+                w0 = int(row.get("width", 0))
+                h0 = int(row.get("height", 0))
+            except Exception:
+                continue
+            sy = y0 + h0 * 0.5
+            for cx0, cy0, cx1, cy1, sy0, sy1, _ in slots:
+                if sy0 - 6 <= sy <= sy1 + 6:
+                    rx0 = max(cx0, cx0 + x0 - 20)
+                    ry0 = max(cy0, cy0 + y0 - sy0)
+                    new_words.append({
+                        "x0": rx0, "y0": ry0, "x1": min(cx1, rx0 + w0), "y1": min(cy1, ry0 + h0),
+                        "text": t, "conf": round(conf, 1)
+                    })
+                    break
+        if not new_words:
+            return words
+        old_bad_set = {id(w) for _, _, _, _, in_c in bad_cells for w in in_c}
+        merged = [w for w in words if id(w) not in old_bad_set] + new_words
+        merged.sort(key=lambda w: (w["y0"], w["x0"]))
+        return merged
+    except Exception:
+        return words
+    finally:
+        try:
+            os.remove(strip_path)
+        except OSError:
+            pass
 
 
 # ------------------------------------------------------------------ PDF
@@ -493,9 +808,25 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                      "ppErr": None, "tessErr": None, "ppSkipped": False}
             pages[str(pno)] = entry
             bmp = os.path.join(tmpdir, "p%d.bmp" % pno)
-            img.convert("L").save(bmp)
+            import numpy as np
+            from PIL import Image
+            gray_arr = np.asarray(img.convert("L"))
+            skew_deg = 0.0
+            if nchars < 20:
+                gray_arr, skew_deg = deskew_gray(gray_arr)
+                if skew_deg:
+                    log("第 %d 页：检测到 %.2f° 偏斜，已自动拉正" % (pno, skew_deg))
+            clean_arr, t_cells, t_box, t_thr, col_xs, row_ys = detect_table_and_clean(gray_arr)
+            Image.fromarray(clean_arr).save(bmp)
             img.close()
-            meta[pno] = (bmp, nchars)
+            if t_box:
+                k_pt = entry["k"] or 1.0
+                entry["tableGrid"] = {
+                    "x": [round(x / k_pt, 2) for x in col_xs],
+                    "y": [round(y / k_pt, 2) for y in row_ys],
+                }
+                log("第 %d 页：检测到表格网格（%d 个非空单元格），已去线送 Tesseract" % (pno, len(t_cells)))
+            meta[pno] = (bmp, nchars, clean_arr if t_box else None, t_cells, t_box, t_thr, col_xs)
             if pool is not None:
                 say(page=pno, total=n, msg="第 %d/%d 页：Tesseract 多线程识别中…" % (pno, n))
 
@@ -509,7 +840,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             else:
                 if not pp_only:
                     entry["tessErr"] = "按参数 --no-tess 关闭了" if args["no_tess"] else "没找到 tesseract\\tesseract.exe（请先运行 安装.bat）"
-                pp_tasks.append((pno, bmp, nchars))
+                pp_tasks.append((pno, *meta[pno]))
 
         done = 0
         for pno, fu in futures.items():
@@ -518,7 +849,10 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             done += 1
             e = pages[str(pno)]
             e["tess"], e["tessMs"], e["tessErr"] = words, ms, err
-            bmp, nchars = meta[pno]
+            bmp, nchars, clean_arr, t_cells, t_box, t_thr, col_xs = meta[pno]
+            if words and t_box and t_cells and clean_arr is not None and tess_exe:
+                words = _tess_refine_numeric_cells(tess_exe, clean_arr, t_cells, col_xs, words, langs, tmpdir, pno)
+                e["tess"] = words
             uncertain, reason = _tess_uncertain(words, nchars)
             if not uncertain and not args.get("force_pp"):
                 e["ppSkipped"] = True
@@ -530,20 +864,24 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             else:
                 log("第 %d 页：Tesseract %s，%d 词（%s），加入 PP-OCRv5 复核队列…" % (
                     pno, ("%.1f 秒" % (ms / 1000)) if words is not None else "失败：" + str(err), len(words or []), reason))
-                pp_tasks.append((pno, bmp, nchars))
+                pp_tasks.append((pno, bmp, nchars, clean_arr, t_cells, t_box, t_thr, col_xs))
 
         if pp_tasks:
             from PIL import Image
-            pp_workers = min(2, len(pp_tasks))
+            pp_workers = 1 if args.get("pp_threads", 2) >= 3 else min(2, len(pp_tasks))
 
             def _run_pp_one(item):
-                pno, bmp, nchars = item
+                pno, bmp, nchars, clean_arr, t_cells, t_box, t_thr, _col_xs = item
                 e = pages[str(pno)]
                 t0 = time.time()
                 try:
                     with Image.open(bmp) as im:
                         rgb = im.convert("RGB")
-                        e["pp"] = pp.run(rgb, long_side=960 if nchars >= 20 else DET_LONG_SIDE)
+                        ls = 960 if nchars >= 20 else DET_LONG_SIDE
+                        if t_box and t_cells and clean_arr is not None:
+                            e["pp"] = pp.run_with_table(rgb, clean_arr, t_cells, t_box, t_thr, long_side=ls)
+                        else:
+                            e["pp"] = pp.run(rgb, long_side=ls)
                     e["ppMs"] = int((time.time() - t0) * 1000)
                     log("第 %d 页：PP-OCRv5 %.1f 秒，%d 行" % (pno, e["ppMs"] / 1000, len(e["pp"] or [])))
                 except Exception as ex:
@@ -556,7 +894,8 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
 
             say(page=pp_tasks[0][0], total=n, msg="PP-OCRv5 并行复核 %d 页中…" % len(pp_tasks))
             if pp_workers == 1:
-                _run_pp_one(pp_tasks[0])
+                for item in pp_tasks:
+                    _run_pp_one(item)
             else:
                 with ThreadPoolExecutor(max_workers=pp_workers) as pp_pool:
                     list(pp_pool.map(_run_pp_one, pp_tasks))
@@ -593,7 +932,7 @@ def process_pdf(pdf_path, args, pp, tess_exe):
 def serve(host, port, args, open_browser=False, allow_any_origin=False):
     """在本机监听，网页把 PDF 交给它识别。默认只监听 127.0.0.1，只接受本机网页的请求。"""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from urllib.parse import urlparse, parse_qs
+    from urllib.parse import urlparse, parse_qs, unquote
     import uuid
 
     state = {"pp": None, "tess": None, "tess_checked": False}
@@ -699,14 +1038,26 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/javascript; charset=utf-8")
                     self.send_header("Content-Length", str(len(b)))
-                    self.send_header("Cache-Control", "max-age=86400")
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(b)
                     return
                 return self._json(404, {"error": "本地离线库未放置"})
-            if u.path in ("/", "/index.html", "/pdf转excel.html"):
-                for fn in ("pdf转excel.html", "index.html"):
-                    fp = os.path.join(HERE, fn)
+            req_path = unquote(u.path)
+            if req_path == "/" or req_path.lower().endswith(".html"):
+                cands = []
+                if req_path != "/":
+                    bn = os.path.basename(req_path)
+                    if bn:
+                        cands.append(os.path.join(HERE, bn))
+                cands += [os.path.join(HERE, "pdf转excel.html"), os.path.join(HERE, "index.html")]
+                try:
+                    others = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.lower().endswith(".html")]
+                    others.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                    cands += others
+                except OSError:
+                    pass
+                for fp in cands:
                     if os.path.isfile(fp):
                         b = open(fp, "rb").read()
                         self.send_response(200)
@@ -716,7 +1067,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                         self.end_headers()
                         self.wfile.write(b)
                         return
-                return self._json(404, {"error": "文件夹里没有 pdf转excel.html"})
+                return self._json(404, {"error": "文件夹里没有找到任何 .html 网页文件"})
             self._json(404, {"error": "没有这个地址"})
 
         def do_POST(self):
@@ -752,7 +1103,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                                     import subprocess
                                     cmd = [tess, bmp, "stdout", "-l", "ita+eng", "--psm", psm, "--tessdata-dir", tessdata_dir(), "-c", "tessedit_create_tsv=1"]
                                     r = subprocess.run(cmd, capture_output=True, timeout=30, env=_tess_env(),
-                                                       creationflags=0x08000000 if os.name == "nt" else 0)
+                                                       creationflags=0x08004000 if os.name == "nt" else 0)
                                     if r.returncode == 0:
                                         words = parse_tsv(r.stdout.decode("utf-8", "replace"))
                                         if words:
@@ -857,8 +1208,20 @@ def check_env():
     return ok
 
 
+def _lower_process_priority():
+    if os.name == "nt":
+        try:
+            import ctypes
+            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            h = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.kernel32.SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS)
+        except Exception:
+            pass
+
+
 def main(argv):
-    args = {"all": False, "no_tess": False, "tess_workers": min(4, max(2, os.cpu_count() or 2)), "pp_threads": max(2, (os.cpu_count() or 4) - 1), "check": False,
+    _lower_process_priority()
+    args = {"all": False, "no_tess": False, "tess_workers": min(2, max(1, (os.cpu_count() or 4) // 2)), "pp_threads": max(1, min(4, (os.cpu_count() or 4) // 2)), "check": False,
             "serve": False, "open": False, "port": 8765, "host": "127.0.0.1", "any_origin": False}
     files = []
     it = iter(argv)
