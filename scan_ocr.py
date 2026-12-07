@@ -21,8 +21,9 @@ import json
 import time
 import shutil
 import tempfile
+import hashlib
 import threading
-from collections import deque
+from collections import deque, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +32,26 @@ TESSDATA = os.path.join(HERE, "tessdata")
 DPI = 300
 DET_LONG_SIDE = 1280
 PACK_VERSION = 1
+API_VERSION = 2
+
+_render_cache = OrderedDict()
+_render_cache_lock = threading.Lock()
+_RENDER_CACHE_MAX = 24
+
+
+def _get_desktop_dir():
+    if os.name == "nt":
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_DESKTOPDIRECTORY = 0x0010 (兼容 OneDrive\Desktop 重定向)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+                if os.path.isdir(buf.value):
+                    return buf.value
+        except Exception:
+            pass
+    d = os.path.join(os.path.expanduser("~"), "Desktop")
+    return d if os.path.isdir(d) else HERE
 
 LATIN_EXTRA = set("àáâèéêìíîòóôùúûÀÈÉÌÒÙçÇ°€£§²³½ªº«»’‘“”–—•·×±®©™µ")
 ZH_PUNCT = set("，。、；：？！（）【】《》“”‘’…—·％＋－＝／＜＞￥")
@@ -672,16 +693,17 @@ def _tess_refine_numeric_cells(exe, clean_arr, cells, col_xs, words, langs, tmpd
     if not bad_cells or len(bad_cells) > 220:
         return words
 
-    # 拼成一张竖向条带（间隔 24px），仅调用 1 次 tesseract
-    pad = 24
-    max_w = max(c[2] - c[0] for c in bad_cells) + 40
+    # 拼成一张竖向条带（间隔 32px、左右留白 28px），防止相邻单元格数字粘连，仅调用 1 次 tesseract
+    pad = 32
+    margin_x = 28
+    max_w = max(c[2] - c[0] for c in bad_cells) + margin_x * 2
     total_h = sum(c[3] - c[1] + pad for c in bad_cells) + pad
     strip = np.full((total_h, max_w), 255, dtype=np.uint8)
     slots = []
     cur_y = pad
     for cx0, cy0, cx1, cy1, in_cell in bad_cells:
         cw, ch = cx1 - cx0, cy1 - cy0
-        strip[cur_y:cur_y + ch, 20:20 + cw] = clean_arr[cy0:cy1, cx0:cx1]
+        strip[cur_y:cur_y + ch, margin_x:margin_x + cw] = clean_arr[cy0:cy1, cx0:cx1]
         slots.append((cx0, cy0, cx1, cy1, cur_y, cur_y + ch, in_cell))
         cur_y += ch + pad
 
@@ -715,8 +737,8 @@ def _tess_refine_numeric_cells(exe, clean_arr, cells, col_xs, words, langs, tmpd
                 continue
             sy = y0 + h0 * 0.5
             for cx0, cy0, cx1, cy1, sy0, sy1, _ in slots:
-                if sy0 - 6 <= sy <= sy1 + 6:
-                    rx0 = max(cx0, cx0 + x0 - 20)
+                if sy0 - 4 <= sy <= sy1 + 4:
+                    rx0 = max(cx0, cx0 + x0 - margin_x)
                     ry0 = max(cy0, cy0 + y0 - sy0)
                     new_words.append({
                         "x0": rx0, "y0": ry0, "x1": min(cx1, rx0 + w0), "y1": min(cy1, ry0 + h0),
@@ -769,6 +791,14 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
     """识别一份 PDF，返回识别包（dict）。pdf_source 可以是文件路径或 PDF 的字节。"""
     import pypdfium2 as pdfium
     say = progress or (lambda *a, **k: None)
+    if isinstance(pdf_source, (bytes, bytearray)):
+        pdf_hash = hashlib.sha256(pdf_source).hexdigest()[:16]
+    else:
+        try:
+            st = os.stat(pdf_source)
+            pdf_hash = hashlib.sha256(f"{os.path.abspath(pdf_source)}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:16]
+        except Exception:
+            pdf_hash = None
     doc = pdfium.PdfDocument(pdf_source)
     n = len(doc)
     only_pages = args.get("only_pages")
@@ -800,25 +830,42 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                 continue
             page_dpi = 220 if nchars >= 20 else DPI
             scale = page_dpi / 72.0
-            img = page.render(scale=scale).to_pil().convert("RGB")
             text_has_chi = bool(re.search(r"[\u3400-\u9fff]", page_text))
             langs = "ita+eng+chi_sim" if (has_chi and text_has_chi) else "ita+eng"
-            entry = {"wpt": round(wpt, 2), "hpt": round(hpt, 2), "w": img.size[0], "h": img.size[1],
-                     "k": scale * max(wpt, hpt) / 842.0, "pp": None, "tess": None, "tessLang": langs,
-                     "ppErr": None, "tessErr": None, "ppSkipped": False}
-            pages[str(pno)] = entry
             bmp = os.path.join(tmpdir, "p%d.bmp" % pno)
             import numpy as np
             from PIL import Image
-            gray_arr = np.asarray(img.convert("L"))
-            skew_deg = 0.0
-            if nchars < 20:
-                gray_arr, skew_deg = deskew_gray(gray_arr)
-                if skew_deg:
-                    log("第 %d 页：检测到 %.2f° 偏斜，已自动拉正" % (pno, skew_deg))
-            clean_arr, t_cells, t_box, t_thr, col_xs, row_ys = detect_table_and_clean(gray_arr)
+            ckey = (pdf_hash, pno, page_dpi) if pdf_hash else None
+            cached = None
+            if ckey is not None:
+                with _render_cache_lock:
+                    cached = _render_cache.get(ckey)
+                    if cached is not None:
+                        _render_cache.move_to_end(ckey)
+            if cached is not None:
+                img_w, img_h, k_val, clean_arr, t_cells, t_box, t_thr, col_xs, row_ys, skew_deg = cached
+            else:
+                img = page.render(scale=scale).to_pil().convert("RGB")
+                img_w, img_h = img.size[0], img.size[1]
+                k_val = scale * max(wpt, hpt) / 842.0
+                gray_arr = np.asarray(img.convert("L"))
+                img.close()
+                skew_deg = 0.0
+                if nchars < 20:
+                    gray_arr, skew_deg = deskew_gray(gray_arr)
+                    if skew_deg:
+                        log("第 %d 页：检测到 %.2f° 偏斜，已自动拉正" % (pno, skew_deg))
+                clean_arr, t_cells, t_box, t_thr, col_xs, row_ys = detect_table_and_clean(gray_arr)
+                if ckey is not None:
+                    with _render_cache_lock:
+                        _render_cache[ckey] = (img_w, img_h, k_val, clean_arr, t_cells, t_box, t_thr, col_xs, row_ys, skew_deg)
+                        while len(_render_cache) > _RENDER_CACHE_MAX:
+                            _render_cache.popitem(last=False)
+            entry = {"wpt": round(wpt, 2), "hpt": round(hpt, 2), "w": img_w, "h": img_h,
+                     "k": k_val, "pp": None, "tess": None, "tessLang": langs,
+                     "ppErr": None, "tessErr": None, "ppSkipped": False}
+            pages[str(pno)] = entry
             Image.fromarray(clean_arr).save(bmp)
-            img.close()
             if t_box:
                 k_pt = entry["k"] or 1.0
                 entry["tableGrid"] = {
@@ -1015,9 +1062,14 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
             if not self._origin_ok():
                 return self._json(403, {"error": "只接受本机网页的请求"})
             u = urlparse(self.path)
+            if u.path == "/health":
+                return self._json(200, {
+                    "ok": True, "app": "scan_ocr", "version": PACK_VERSION, "apiVersion": API_VERSION,
+                    "endpoints": ["/ping", "/health", "/ocr", "/job/", "/crop_ocr", "/save_excel"]
+                })
             if u.path == "/ping":
                 exe = find_tesseract() if not args["no_tess"] else None
-                return self._json(200, {"ok": True, "app": "scan_ocr", "version": PACK_VERSION,
+                return self._json(200, {"ok": True, "app": "scan_ocr", "version": PACK_VERSION, "apiVersion": API_VERSION,
                                         "tesseract": bool(exe), "tessVersion": tess_version(exe) if exe else None,
                                         "models": (os.path.isfile(os.path.join(MODELS, "ppocrv5_dict.txt")) and
                                                   any(os.path.isfile(os.path.join(MODELS, f)) for f in ("PP-OCRv5_server_det_infer.onnx", "PP-OCRv5_mobile_det_infer.onnx")) and
@@ -1114,6 +1166,30 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                     return self._json(200, {"ppText": pp_text, "tessText": tess_text})
                 except Exception as e:
                     return self._json(500, {"error": ("重扫失败：%s" % e)[:200]})
+            if u.path == "/save_excel":
+                q = parse_qs(u.query)
+                raw_name = unquote((q.get("name") or ["output.xlsx"])[0])
+                safe_name = os.path.basename(raw_name).strip() or "output.xlsx"
+                safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", safe_name)
+                if not safe_name.lower().endswith(".xlsx"):
+                    safe_name += ".xlsx"
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = 0
+                if n <= 0 or n > 50 * 1024 * 1024:
+                    return self._json(400, {"error": "Excel 文件为空或超过 50MB"})
+                body = self.rfile.read(n)
+                try:
+                    desktop = _get_desktop_dir()
+                    os.makedirs(desktop, exist_ok=True)
+                    out_path = os.path.join(desktop, safe_name)
+                    with open(out_path, "wb") as f:
+                        f.write(body)
+                    log("已保存 Excel 到桌面：" + out_path)
+                    return self._json(200, {"ok": True, "path": out_path})
+                except Exception as e:
+                    return self._json(500, {"error": ("保存桌面失败：%s" % e)[:200]})
             if u.path != "/ocr":
                 return self._json(404, {"error": "没有这个地址"})
             q = parse_qs(u.query)

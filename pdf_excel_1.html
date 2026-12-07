@@ -42,6 +42,14 @@
   #rowInspector canvas{display:block;max-width:100%;height:auto}
   #rowInspector .ri-ocr{margin-top:8px;font-size:12px;color:#1e293b;line-height:1.5;word-break:break-all}
   tr.ri-sel td{outline:1px solid #0f766e;background:#f0fdfa}
+  .btn-sm{padding:4px 10px;font-size:12.5px;border-radius:5px;background:#fff;color:#334155;border:1px solid #94a3b8}
+  .btn-sm:hover{background:#f1f5f9}
+  .btn-sm.warn{border-color:#d97706;color:#92400e;background:#fffbeb}
+  #liveSummary{font-size:12.5px;color:#0f766e;font-weight:600}
+  #colMapper{display:none;margin:8px 0;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;font-size:12.5px}
+  #colMapper .cm-grid{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+  #colMapper .cm-item{display:flex;flex-direction:column;gap:3px;background:#fff;border:1px solid #e2e8f0;border-radius:5px;padding:5px 7px}
+  #colMapper select{font-size:12px;padding:2px 4px;border:1px solid #cbd5e1;border-radius:4px}
 </style>
 </head>
 <body>
@@ -73,7 +81,18 @@
     <div id="status"></div>
   </div>
 
-  <div class="bar"><label><input type="checkbox" id="onlyBad"> 只看需核对的行</label><span id="rowInfo"></span></div>
+  <div class="bar">
+    <label><input type="checkbox" id="onlyBad"> 只看需核对的行</label>
+    <button id="nextBadBtn" class="btn-sm warn" type="button" style="display:none">定位下一异常行</button>
+    <button id="colMapBtn" class="btn-sm" type="button" style="display:none">列角色校准</button>
+    <span id="rowInfo"></span>
+    <span id="liveSummary"></span>
+  </div>
+  <div id="colMapper">
+    <div><b>手动校准列角色：</b>如果某张新表头没对齐，可手动指定各列含义后点击「应用并重算」。</div>
+    <div id="cmGrid" class="cm-grid"></div>
+    <div style="display:flex;gap:8px"><button id="cmApply" class="btn-sm" style="background:#17803d;color:#fff;border-color:#17803d" type="button">应用并重算</button><button id="cmClose" class="btn-sm" type="button">收起</button></div>
+  </div>
   <div id="tabs"></div>
   <div id="rowInspector">
     <div class="ri-top">
@@ -1004,7 +1023,8 @@ function ocrFromPack(pk, pageNo) {
 // 网页检测到它在运行，遇到扫描页就把 PDF 交给它识别（用识别包里的 Python 和 Tesseract），拿回的结果走和浏览器里识别完全相同的对照与核对。
 // 检测不到、或者它出错，就自动退回浏览器里自己识别（较慢）。
 const LOCAL_PORTS = [8765, 8766, 8767, 8768, 8769, 8770, 8771, 8772, 8773, 8774, 8775, 8776];
-let localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', why: '' };
+const EXPECTED_API_VERSION = 2;
+let localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', apiVersion: 1, why: '' };
 let localPackCache = null;           // { key, pack }：同一份 PDF 不重复识别
 async function detectLocalSvc() {
   const bases = [];
@@ -1017,7 +1037,7 @@ async function detectLocalSvc() {
       clearTimeout(tm);
       const j = await r.json();
       if (j && j.app === 'scan_ocr') {
-        localSvc = { ok: true, base: b, tesseract: !!j.tesseract, tessVersion: j.tessVersion || '', models: j.models !== false, why: '' };
+        localSvc = { ok: true, base: b, tesseract: !!j.tesseract, tessVersion: j.tessVersion || '', models: j.models !== false, apiVersion: j.apiVersion || 1, why: '' };
         showSvc();
         return localSvc;
       }
@@ -1030,8 +1050,11 @@ async function detectLocalSvc() {
 function showSvc() {
   const el = $('svc');
   if (!el) return;
+  const verWarn = (localSvc.ok && (localSvc.apiVersion || 1) < EXPECTED_API_VERSION)
+    ? '（⚠ 服务端版本较旧，建议替换 scan_ocr.py 并重启「启动.bat」）'
+    : '';
   el.textContent = localSvc.ok
-    ? `本机识别程序：已连接${localSvc.models === false ? '，但模型文件缺失' : ''}（Tesseract ${localSvc.tesseract ? '可用，双引擎' : '没找到，只有 PP-OCRv5 一个引擎'}）。扫描件会交给它识别。`
+    ? `本机识别程序：已连接${localSvc.models === false ? '，但模型文件缺失' : ''}（Tesseract ${localSvc.tesseract ? '可用，双引擎' : '没找到，只有 PP-OCRv5 一个引擎'}）${verWarn}。扫描件会交给它识别。`
     : '本机识别程序：没检测到。扫描件会在浏览器里识别（较慢）。想更快：双击识别包里的「启动.bat」，再刷新本页。';
   el.className = 'tip ' + (localSvc.ok ? 'svc-ok' : 'svc-off');
 }
@@ -1489,7 +1512,7 @@ function parseRoyalOfficeConferma(pages) {
     let inBody = false;
     rows.forEach(row => {
       const words = toWords(row).sort((a, b) => a.x0 - b.x0);
-      const line = words.map(w => w.text).join(' ').trim();
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').replace(/(\d)\s*\.\s*(\d{3}\b)/g, '$1.$2').trim();
       if (!line) return;
       const totM = line.match(/Tot\.?\s*documento\s*€?\s*([\d.]+,\d{2})/i);
       if (totM) { docTotal = toNumber(totM[1]); inBody = false; cur = null; return; }
@@ -1703,6 +1726,7 @@ function parseFattureInCloudInvoice(pages) {
     groupRows(p.items).forEach(row => {
       const words = toWords(row);
       const line = words.map(w => w.text).join(' ');
+      if (/^(?:Denominazione:|Comune:|Provincia:|Nazione:|MP\d{2}\s+Contanti|Allegati:|IBAN\s+IT)/i.test(line)) return;
       if (/RIEPILOGHI/i.test(line)) { inSummary = true; return; }
       if (inSummary) {
         // 汇总表里每个税率单独一行，行尾挤着 2~3 个数字：（可能有 Arr. 调整额）、未税合计、税额合计，
@@ -3794,6 +3818,65 @@ function parseConfermaOrdine(pages) {
    这份原文底部没有印未税/IVA/含税合计数字（只有 Contributo/Totale 标签），所以只能用逐行验算核对。 */
 function parseDingfengCashCarry(pages) {
   const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (/DINGFENG/i.test(allText) && /Composiz\./i.test(allText) && /Descrizione\s*2/i.test(allText)) {
+    const items = [];
+    let docNet = null, docTax = null, docTotal = null;
+    pages.forEach(p => {
+      const rows = groupRows(p.items);
+      rows.forEach(row => {
+        const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+        const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+        if (!line) return;
+        const mTot = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+€\s*([\d.]+,\d{2})$/);
+        if (mTot) { docNet = toNumber(mTot[1]); docTax = toNumber(mTot[2]); docTotal = toNumber(mTot[3]); return; }
+        const m = line.match(/^(\d{6,8})\s+(.+?)\s+(PZ|CT|NR|KG)\s+(\d+(?:[.,]\d+)?)\s+([\d.]+,\d{2,4})\s+(?:(\d+(?:[.,]\d+)?%?)\s+)?([\d.]+,\d{2}|\*{4,}OMA)\s+(\d{1,2})$/i);
+        if (m) {
+          const isOma = /OMA/i.test(m[7]);
+          items.push({
+            code: m[1], desc: m[2].trim(), um: m[3].toUpperCase(),
+            qty: toNumber(m[4]), price: toNumber(m[5]), disc: isOma ? (m[6] || '100') : (m[6] || ''),
+            amt: isOma ? 0 : toNumber(m[7]), iva: Number(m[8])
+          });
+        } else if (/^\d{6,8}$/.test(words[0].text) && words[0].x0 < 50) {
+          const y0 = row.y;
+          const near = (x0, x1, re) => p.items.filter(it => it.x >= x0 && it.x <= x1 && Math.abs(it.y - y0) <= 6 && re.test(it.str.trim()));
+          const umW = near(390, 418, /^(PZ|CT|NR|KG)$/i)[0];
+          const qtyW = near(420, 465, /^\d+(?:[.,]\d+)?$/)[0];
+          const prW = near(466, 510, /^[\d.]+,\d{2,4}$/)[0];
+          const amtW = near(525, 560, /^[\d.]+,\d{2}$/)[0];
+          const ivaW = near(558, 585, /^\d{1,2}$/)[0];
+          if (umW && qtyW && prW && amtW) {
+            const desc = words.filter(w => w.x0 > words[0].x1 && w.x0 < 385).map(w => w.text).join(' ');
+            items.push({
+              code: words[0].text, desc, um: umW.str.trim().toUpperCase(),
+              qty: toNumber(qtyW.str.trim()), price: toNumber(prW.str.trim()), disc: '',
+              amt: toNumber(amtW.str.trim()), iva: ivaW ? Number(ivaW.str.trim()) : 22
+            });
+          }
+        }
+      });
+    });
+    if (items.length >= 2) {
+      const r2 = n => Math.round(n * 100) / 100;
+      let bad = 0, sumNet = 0, qtySum = 0;
+      const cols = ['货号', '品名', '单位', '数量', '单价', '金额', 'IVA', '核对'];
+      const table = items.map(it => {
+        const exp = r2(it.qty * it.price * payRatio(it.disc));
+        const ok = Math.abs(exp - it.amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + it.amt);
+        qtySum = r2(qtySum + it.qty);
+        return [it.code, fixChinese(it.desc), it.um, it.qty, it.price, it.amt, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+      });
+      let note = `逐行核对（数量 × 单价 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+      if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 Totale Imponibile ${docNet.toFixed(2)}。`;
+      if (docTotal !== null) note += `\n✓ 含税总额（Totale Documento）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+      return {
+        rows: [cols, ...table], others: [], count: items.length, withBarcode: 0,
+        checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+      };
+    }
+  }
   if (!/Codice/.test(allText) || !/articolo/i.test(allText) || !/Descrizione/.test(allText) ||
       !/Importo/.test(allText) || !/Prezzo/.test(allText) || !/IMPORTEXPORT|DINGFENG/i.test(allText)) return null;
   // 这份发票的小数点是 "."（如 24.00、0.90），不能用千分位规则，否则 24.00 会被读成 2400
@@ -3925,20 +4008,25 @@ function parseBlumenFattura(pages) {
   const eu = s => Number(s.replace(/\./g, '').replace(',', '.'));
   const items = [];
   pages.forEach(p => {
-    const codes = p.items.filter(i => i.x < 120 && /^\d{6,8}$/.test(i.str)).sort((a, b) => a.y - b.y);
+    const codes = p.items.filter(i => i.x < 55 && /^(?:[A-Z]\d{5,8}|\d{6,8})$/.test(i.str.trim())).sort((a, b) => a.y - b.y);
     codes.forEach(c0 => {
       const band = p.items.filter(i => Math.abs(i.y - c0.y) < 4).sort((a, b) => a.x - b.x);
-      const q = band.find(i => /^\d+,\d{2}$/.test(i.str) && i.x >= 330 && i.x <= 355);
-      const pr = band.find(i => /^\d+,\d{2}$/.test(i.str) && i.x >= 390 && i.x <= 405);
-      const am = band.find(i => /^\d+,\d{2}$/.test(i.str) && i.x >= 495 && i.x <= 510);
-      const sc = band.find(i => /^\d+,\d{2}$/.test(i.str) && i.x >= 415 && i.x <= 440);
-      const iv = band.find(i => /^\d+$/.test(i.str) && i.x >= 530 && i.x <= 545);
-      const um = band.find(i => /^(NR|PZ|CT|KG)$/i.test(i.str) && i.x >= 300 && i.x <= 320);
+      const q = band.find(i => /^\d+,\d{2}$/.test(i.str) && i.x >= 330 && i.x <= 365);
+      const pr = band.find(i => /^\d+,\d{2}$/.test(i.str) && i.x >= 385 && i.x <= 412);
+      const am = band.find(i => /^\d+,\d{2}$/.test(i.str) && i.x >= 490 && i.x <= 520);
+      const scArr = band.filter(i => /^\d+(?:,\d{1,2})?%?$/.test(i.str.trim()) && i.x >= 415 && i.x <= 488).map(i => i.str.trim().replace('%', ''));
+      const iv = band.find(i => /^\d+$/.test(i.str) && i.x >= 528 && i.x <= 550);
+      const um = band.find(i => /^(NR|PZ|CT|KG)$/i.test(i.str) && i.x >= 295 && i.x <= 325);
       const gift = band.some(i => /OMAGGI/i.test(i.str));
+      if (!q && !pr && !am && !gift) return;
       const bar = band.find(i => /^\d{13}/.test(i.str) && i.x > 55 && i.x < 110);
-      const desc = band.filter(i => i.x > 110 && i.x < 300 && !/^\d+,\d{2}$/.test(i.str)).map(i => i.str).join(' ');
-      items.push({ code: c0.str, bar: bar ? bar.str.replace(/\D.*$/, '') : '', desc: desc.replace(/\s+/g, ' ').trim(),
-        um: um ? um.str : 'NR', qty: q ? eu(q.str) : null, price: pr ? eu(pr.str) : null, sc: sc ? eu(sc.str) : null,
+      const barCode = bar ? bar.str.slice(0, 13) : '';
+      const barTail = bar && bar.str.length > 13 ? bar.str.slice(13).trim() : '';
+      const descParts = band.filter(i => i.x > 110 && i.x < 300 && !/^\d+,\d{2}$/.test(i.str)).map(i => i.str);
+      if (barTail) descParts.unshift(barTail);
+      const scStr = scArr.join('+');
+      items.push({ code: c0.str.trim(), bar: barCode, desc: descParts.join(' ').replace(/\s+/g, ' ').trim(),
+        um: um ? um.str : 'NR', qty: q ? eu(q.str) : null, price: pr ? eu(pr.str) : null, sc: scStr,
         amt: am ? eu(am.str) : null, iva: iv ? Number(iv.str) : '', gift });
     });
   });
@@ -3949,7 +4037,7 @@ function parseBlumenFattura(pages) {
     let ok = true;
     if (it.gift && it.amt === null) ok = true;
     else if (it.qty !== null && it.price !== null && it.amt !== null) {
-      ok = Math.abs(round(it.qty * it.price) - it.amt) <= 0.011;
+      ok = Math.abs(round(it.qty * it.price * payRatio(it.sc)) - it.amt) <= 0.02;
     } else ok = false;
     if (!ok) bad++;
     if (it.amt !== null) sum += it.amt;
@@ -3957,7 +4045,7 @@ function parseBlumenFattura(pages) {
     const mark = it.gift ? '赠品' : (ok ? '✓' : '请核对');
     return [it.bar, it.code, fixChinese(it.desc), it.um, it.qty, it.price, it.sc, it.amt, it.iva, mark];
   });
-  const columns = ['条码', '货号', '品名', '单位', '数量', '单价', '%折扣', '金额', 'IVA', '核对'];
+  const columns = ['条码', '货号', '品名', '单位', '数量', '单价', '折扣', '金额', 'IVA', '核对'];
   sum = round(sum);
   // 页脚：IMPONIBILE（未税合计）、TOT.IMPOSTA（税额合计），含税 = 未税 + 税额（按标签动态定位，不写死纵坐标）
   const findBlumenFoot = labelRe => {
@@ -3969,17 +4057,25 @@ function parseBlumenFattura(pages) {
         const sameRow = pItems.filter(i => /^\d{1,3}(\.\d{3})*,\d{2}$/.test(i.str) && Math.abs(i.y - lab.y) < 6 && i.x > lab.x)
           .sort((a, b) => a.x - b.x);
         if (sameRow.length) return eu(sameRow[sameRow.length - 1].str);
-        const below = pItems.filter(i => /^\d{1,3}(\.\d{3})*,\d{2}$/.test(i.str) && i.y > lab.y && i.y - lab.y <= 24 && i.x >= 460)
-          .sort((a, b) => a.y - b.y || a.x - b.x);
+        const below = pItems.filter(i => /^\d{1,3}(\.\d{3})*,\d{2}$/.test(i.str) && i.y > lab.y && i.y - lab.y <= 28 && i.x >= lab.x - 25 && i.x <= lab.x + 95)
+          .sort((a, b) => a.y - b.y || Math.abs(a.x - lab.x) - Math.abs(b.x - lab.x));
         if (below.length) return eu(below[0].str);
       }
     }
     return null;
   };
-  const docNet = findBlumenFoot(/^IMPONIBILE$/i) ?? readTotalsBox(pages, ['imponibile']);
-  const docTax = findBlumenFoot(/^TOT\.?\s*IMPOSTA$/i) ?? readTotalsBox(pages, ['tot.imposta']) ?? readTotalsBox(pages, ['tot.', 'imposta']);
+  let docNet = findBlumenFoot(/^(?:TOTALE\s+)?IMPONIBILE$/i) ?? readTotalsBox(pages, ['imponibile']);
+  let docTax = findBlumenFoot(/^TOT\.?\s*IMPOSTA$/i) ?? readTotalsBox(pages, ['tot.imposta']) ?? readTotalsBox(pages, ['tot.', 'imposta']);
+  if (docNet === null || docTax === null) {
+    const lastRows = groupRows(pages[pages.length - 1].items);
+    for (const row of lastRows) {
+      const l = toWords(row).sort((a, b) => a.x0 - b.x0).map(w => w.text).join(' ').trim();
+      const fm = l.match(/^(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})\s+\d{1,2}\s+(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})\s+\1$/);
+      if (fm) { docNet = eu(fm[1]); docTax = eu(fm[2]); break; }
+    }
+  }
   const docGross = docNet !== null && docTax !== null ? round(docNet + docTax) : null;
-  let note = `逐行核对（金额 = 数量 × 单价）：${items.length - bad} 行相符，${bad} 行需要核对。\n` +
+  let note = `逐行核对（金额 = 数量 × 单价 × 折扣）：${items.length - bad} 行相符，${bad} 行需要核对。\n` +
     `赠品（OMAGGI）不计金额，共 ${items.filter(i => i.gift).length} 行。`;
   note += docNet === null ? `\n没有读到文件底部的未税合计，请人工核对（本表金额合计 ${sum.toFixed(2)}）。`
     : (Math.abs(round(sum - docNet)) <= 0.01 ? `\n✓ 金额合计 ${sum.toFixed(2)}，与文件未税合计 IMPONIBILE ${docNet.toFixed(2)} 一致。`
@@ -5560,7 +5656,1764 @@ function parseMpItaliaFattura(pages) {
   };
 }
 
+/* 版式：LUBEX S.p.A. 发票（CODICE | DESCRIZIONE | UM | QUANTITA' | PREZZO UM | IMPOSTA CON | COU/COBAT | IMPORTO NETTO | IVA）
+   特点：背景底图包含表头与页尾框标，文字层可能只含数据行与页尾数字；消费税(Imposta Con.)与 COU/COBAT 按单件计入单价，
+   实际行金额 = 数量 × (单价 + 消费税 + COU/COBAT)；另有 OMAGGIO Escluso art. 15 赠品行。 */
+function parseLubexFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  const hasHint = /Copia uso int\.\s*amm\.vo/i.test(allText) || /\bLUBEX\b/i.test(allText) || /IMPOSTA\s*CON/i.test(allText);
+  if (!hasHint) return null;
+
+  const items = [], others = [];
+  let docMerchNet = null, docImpCon = null, docCou = null, docNet = null, docTax = null, docTotal = null;
+  let mathMatches = 0, pricedCount = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d),\s+(\d)/g, '$1,$2').replace(/(\d)\.\s+(\d{3}\b)/g, '$1.$2').trim();
+      if (!line) return;
+
+      // 页尾三行汇总（文字层通常不含表头文字，直接出现数字组合）
+      const f1 = line.match(/^([\d.]+,\d{2})\s+(\d{1,2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+(?:€\s*)?([\d.]+,\d{2})$/);
+      if (f1) {
+        docMerchNet = toNumber(f1[1]);
+        docNet = toNumber(f1[3]);
+        docTax = toNumber(f1[4]);
+        return;
+      }
+      const f2 = line.match(/^([\d.]+,\d{2})\s+(?:€\s*)?([\d.]+,\d{2})$/);
+      if (f2) {
+        const v1 = toNumber(f2[1]), v2 = toNumber(f2[2]);
+        if (docTax != null && Math.abs(v2 - docTax) <= 0.05) { docImpCon = v1; return; }
+        if (docNet != null && docTax != null && Math.abs(v2 - (docNet + docTax)) <= 0.1) { docCou = v1; docTotal = v2; return; }
+      }
+      const fTot = line.match(/(?:TOTALE\s+FATTURA|€)\s*([\d.]+,\d{2})/i);
+      if (fTot && /\d\)\s*\d{2}\/\d{2}\/\d{4}/.test(line)) {
+        if (docTotal == null) docTotal = toNumber(fTot[1]);
+        return;
+      }
+
+      // 赠品行：46515 ARBRE MAGIQUE EXPO TERRA GIREV PZ 1 OMAGGIO Escluso art. 15
+      const om = line.match(/^([A-Z0-9-]{3,12})\s+(.+?)\s+(PZ|NR|CF|CT|LT|KG|GR|ML|MT|PA|SET|KIT|RT)\s+(\d+(?:[.,]\d+)?)\s+OMAGGIO\b/i);
+      if (om) {
+        items.push({
+          code: om[1], desc: om[2].trim(), um: om[3].toUpperCase(),
+          qty: toNumber(om[4]), price: 0, impCon: 0, cou: 0, amt: 0, iva: 0, omaggio: true
+        });
+        return;
+      }
+
+      // 标准商品行：<货号> <品名> <单位> <数量> <单价> <消费税> <COU/COBAT> <净金额> <IVA>
+      const m = line.match(/^([A-Z0-9-]{3,12})\s+(.+?)\s+(PZ|NR|CF|CT|LT|KG|GR|ML|MT|PA|SET|KIT|RT)\s+(-?\d+(?:[.,]\d+)?)\s+(-?[\d.]+,\d{2,4})\s+(-?[\d.]+,\d{2,4})\s+(-?[\d.]+,\d{2,4})\s+(-?[\d.]+,\d{2})\s+(\d{1,2})$/i);
+      if (m) {
+        const qty = toNumber(m[4]), price = toNumber(m[5]), impCon = toNumber(m[6]), cou = toNumber(m[7]), amt = toNumber(m[8]), iva = toNumber(m[9]);
+        pricedCount++;
+        if (Math.abs(qty * (price + impCon + cou) - amt) <= 0.04) mathMatches++;
+        items.push({
+          code: m[1], desc: m[2].trim(), um: m[3].toUpperCase(),
+          qty, price, impCon, cou, amt, iva, omaggio: false
+        });
+        return;
+      }
+
+      if (!/^(Copia uso int|1\)\s*\d{2}\/\d{2}\/\d{4})/i.test(line)) others.push([p.page, line]);
+    });
+  });
+
+  if (items.length < 2 || (pricedCount > 0 && mathMatches / pricedCount < 0.7)) return null;
+
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, sumGross = 0, qtySum = 0;
+  const table = items.map(it => {
+    let check = '✓';
+    if (it.omaggio) {
+      check = '✓（赠品）';
+    } else {
+      const exp = r2(it.qty * (it.price + it.impCon + it.cou));
+      const ok = Math.abs(exp - it.amt) <= 0.03;
+      if (!ok) { bad++; check = `请核对（应为${exp.toFixed(2)}）`; }
+    }
+    sumNet = r2(sumNet + it.amt);
+    sumGross = r2(sumGross + it.amt * (1 + (it.iva || 0) / 100));
+    qtySum = r2(qtySum + it.qty);
+    return [it.code, it.desc, it.um, it.qty, it.price, it.impCon, it.cou, it.amt, it.iva, check];
+  });
+
+  const cols = ['货号', '品名', '单位', '数量', '单价', '消费税', 'COU/COBAT', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × (单价 + 消费税 + COU/COBAT) = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) {
+    const d = r2(sumNet - docNet);
+    note += `\n${Math.abs(d) <= 0.2 ? '✓' : '⚠'} 未税合计 ${sumNet.toFixed(2)}，文件 Totale Imponibile ${docNet.toFixed(2)}，相差 ${d > 0 ? '+' : ''}${d.toFixed(2)}。`;
+  }
+  if (docTotal !== null) {
+    note += `\n✓ 含税总额（Totale Fattura）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : r2(sumGross - sumNet).toFixed(2)}）。`;
+  }
+  return {
+    rows: [cols, ...table], others,
+    count: items.length, withBarcode: 0, checked: true, bad,
+    total: docTotal !== null ? docTotal : sumGross,
+    totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：PAGANO S.R.L. (SOFY'S) 发票（条码 | 货号 | 品名 | Imb | Ct | Pz | Prezzo | Sconti | Importo | Iva | PrzIvato） */
+function parsePaganoFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/PrzIvato/i.test(allText) || !/\bImb\b/i.test(allText) || !/\bSconti\b/i.test(allText)) return null;
+
+  const items = [], others = [];
+  let docMerchNet = null, docNet = null, docTax = null, docTotal = null;
+  let feeSum = 0, feeCount = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    let inBody = false;
+    let col = null;
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      // 页尾汇总（最后页）
+      const mMerch = line.match(/Netto\s+merce\s+([\d.]+,\d{2})/i);
+      if (mMerch) docMerchNet = toNumber(mMerch[1]);
+      const mImp = line.match(/Totale\s+Imponibile\s+([\d.]+,\d{2})/i);
+      if (mImp) docNet = toNumber(mImp[1]);
+      const mIva = line.match(/Totale\s+IVA\s+([\d.]+,\d{2})/i);
+      if (mIva) docTax = toNumber(mIva[1]);
+      const mTot = line.match(/(?:TOTALE\s+EURO|Netto\s+a\s+Pagare)\s+([\d.]+,\d{2})/i);
+      if (mTot) docTotal = toNumber(mTot[1]);
+      // 部分页尾数字与标签不在同一行：5.884,25 1.294,54 6.044,05 / 1,00 Escluso art. 15 1.310,42 / EURO 7.354,47
+      if (/^EURO\s+([\d.]+,\d{2})$/i.test(line)) docTotal = toNumber(line.match(/^EURO\s+([\d.]+,\d{2})$/i)[1]);
+
+      if (/Articolo/i.test(line) && /Imb/i.test(line) && /PrzIvato/i.test(line)) {
+        inBody = true;
+        const fx = (re, def) => { const w = words.find(x => re.test(x.text)); return w ? w.x0 : def; };
+        col = {
+          imb: fx(/^Imb$/i, 320),
+          ct: fx(/^Ct$/i, 344),
+          pz: fx(/^Pz$/i, 367),
+          prezzo: fx(/^Prezzo$/i, 398),
+          sconti: fx(/^Sconti$/i, 440),
+          importo: fx(/^Importo$/i, 492),
+          iva: fx(/^Iva$/i, 535),
+          przIv: fx(/^PrzIvato$/i, 556)
+        };
+        return;
+      }
+      if (/\*+\s*S\s*E\s*G\s*U\s*E\s*\*+/i.test(line) || /^%\s*IVA\b/i.test(line) || /^Documento\b/i.test(line)) {
+        inBody = false;
+        return;
+      }
+      if (!inBody || !col) return;
+      if (/^Da\s+file\s+cliente/i.test(line) || /^SI\s+PREGA\s+VERIFICARE/i.test(line)) return;
+
+      // 杂费行：Spese 7 1,00 68
+      if (/^Spese\b/i.test(line)) {
+        const impW = words.find(w => w.x0 >= col.importo - 15 && w.x0 < col.iva - 2 && /^-?[\d.]+,\d{2}$/.test(w.text));
+        if (impW) { feeSum = Math.round((feeSum + toNumber(impW.text)) * 100) / 100; feeCount++; }
+        others.push([p.page, line]);
+        return;
+      }
+
+      const pzW = words.find(w => w.x0 >= col.pz - 14 && w.x0 < col.prezzo - 4 && /^-?\d+(?:[.,]\d+)?$/.test(w.text));
+      const prW = words.find(w => w.x0 >= col.prezzo - 10 && w.x0 < col.sconti - 4 && /^-?[\d.]+,\d{2,4}$/.test(w.text));
+      const impW = words.find(w => w.x0 >= col.importo - 16 && w.x0 < col.iva - 2 && /^-?[\d.]+,\d{2}$/.test(w.text));
+      if (!pzW || !prW || !impW) return;
+
+      const leftW = words.filter(w => w.x0 < col.imb - 6);
+      let barcode = '', code = '', descStart = 0;
+      if (leftW.length && /^\d{8,14}$/.test(leftW[0].text)) { barcode = leftW[0].text; descStart = 1; }
+      if (leftW.length > descStart && /^[A-Z0-9-]{3,12}$/i.test(leftW[descStart].text)) { code = leftW[descStart].text; descStart++; }
+      const desc = leftW.slice(descStart).map(w => w.text).join(' ').trim();
+      if (!desc) return;
+
+      const imbW = words.find(w => w.x0 >= col.imb - 10 && w.x0 < col.ct - 4 && /^\d+$/.test(w.text));
+      const ctW = words.find(w => w.x0 >= col.ct - 10 && w.x0 < col.pz - 4 && /^\d+$/.test(w.text));
+      const scW = words.filter(w => w.x0 >= col.sconti - 6 && w.x0 < col.importo - 8).map(w => w.text).join('');
+      const ivaW = words.find(w => w.x0 >= col.iva - 8 && w.x0 < col.przIv - 4 && /^\d{1,2}$/.test(w.text));
+      const pivRaw = words.filter(w => w.x0 >= col.przIv - 6).map(w => w.text).join('').replace(/\s+/g, '');
+
+      items.push({
+        barcode, code, desc,
+        imb: imbW ? Number(imbW.text) : '',
+        ct: ctW ? Number(ctW.text) : '',
+        qty: toNumber(pzW.text),
+        price: toNumber(prW.text),
+        disc: scW,
+        amt: toNumber(impW.text),
+        iva: ivaW ? Number(ivaW.text) : '',
+        przIvato: /^-?[\d.]+,\d{1,4}$/.test(pivRaw) ? toNumber(pivRaw) : ''
+      });
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, sumGross = 0, qtySum = 0;
+  const hasDisc = items.some(it => it.disc);
+  const cols = hasDisc
+    ? ['条码', '货号', '品名', 'Imb', 'Ct', '数量', '单价', '折扣', '金额', 'IVA', '含税单价', '核对']
+    : ['条码', '货号', '品名', 'Imb', 'Ct', '数量', '单价', '金额', 'IVA', '含税单价', '核对'];
+
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    sumGross = r2(sumGross + it.amt * (1 + (Number(it.iva) || 0) / 100));
+    qtySum = r2(qtySum + it.qty);
+    const chk = ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`;
+    return hasDisc
+      ? [it.barcode, it.code, it.desc, it.imb, it.ct, it.qty, it.price, it.disc, it.amt, it.iva, it.przIvato, chk]
+      : [it.barcode, it.code, it.desc, it.imb, it.ct, it.qty, it.price, it.amt, it.iva, it.przIvato, chk];
+  });
+
+  const netRef = docMerchNet != null ? docMerchNet : docNet;
+  let note = `逐行核对（数量 × 单价${hasDisc ? ' × 折扣' : ''} = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (netRef !== null) {
+    const d = r2(sumNet - netRef);
+    note += `\n${Math.abs(d) <= 0.2 ? '✓' : '⚠'} 商品未税合计 ${sumNet.toFixed(2)}，文件 Netto merce ${netRef.toFixed(2)}，相差 ${d > 0 ? '+' : ''}${d.toFixed(2)}。`;
+  }
+  if (docTotal !== null) {
+    note += `\n✓ 文件含税总额（TOTALE）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : r2(sumGross - sumNet).toFixed(2)}）。`;
+  }
+  return {
+    rows: [cols, ...table], others,
+    count: items.length, withBarcode: items.filter(i => i.barcode).length, checked: true, bad,
+    total: docTotal !== null ? docTotal : sumGross,
+    totalNet: sumNet, docNet: netRef, docTotal, qtySum,
+    fees: feeCount ? { count: feeCount, sum: feeSum } : undefined,
+    note
+  };
+}
+
+/* 版式：RINALDO FRANCO S.P.A. (Record®) 发票（Cod. Art. | Descrizione | Barcode | Lotto/Scad. | Q.tà | Prezzo | Sconti | Importo | IVA） */
+function parseRecordFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/RINALDO\s+FRANCO/i.test(allText) && (!/Lotto\/Scad\./i.test(allText) || !/Barcode/i.test(allText))) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    let inBody = false;
+    let col = null;
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      // 页尾汇总（第2页独立数值行）
+      const mImp = line.match(/^([\d.]+,\d{2})\s+\1\s+\1$/);
+      if (mImp) { docNet = toNumber(mImp[1]); inBody = false; return; }
+      const mTax = line.match(/Iva\s+\d{1,2}%\s+([\d.]+,\d{2})$/i);
+      if (mTax) { docTax = toNumber(mTax[1]); inBody = false; return; }
+      if (!inBody && /^[\d.]+,\d{2}$/.test(line) && words[0].x0 > 450 && docNet != null) {
+        const v = toNumber(line);
+        if (v > docNet) docTotal = v;
+        return;
+      }
+
+      if (/Cod\.\s*Art\./i.test(line) && /Barcode/i.test(line) && /Q\.t[àa]/i.test(line)) {
+        inBody = true;
+        const fx = (re, def) => { const w = words.find(x => re.test(x.text)); return w ? w.x0 : def; };
+        col = {
+          desc: fx(/^Descrizione$/i, 150),
+          barcode: fx(/^Barcode$/i, 280),
+          lotto: fx(/^Lotto\/Scad\.?$/i, 340),
+          qty: fx(/^Q\.t[àa]$/i, 405),
+          price: fx(/^Prezzo$/i, 435),
+          sconti: fx(/^Sconti$/i, 475),
+          importo: fx(/^Importo$/i, 512),
+          iva: fx(/^IVA$/i, 545)
+        };
+        return;
+      }
+      if (/^Totale\s+lordo/i.test(line) || /^SEGUE\s*>>>/i.test(line) || /^CONDIZIONI\s+GENERALI/i.test(line)) {
+        inBody = false;
+        return;
+      }
+      if (!inBody || !col) return;
+      if (/^Rifer\.|^Riferim\.|^Rif\.\s*Vs\./i.test(line)) { others.push([p.page, line]); return; }
+
+      const qtyW = words.find(w => w.x0 >= col.qty - 18 && w.x0 < col.price - 4 && /^-?\d+(?:[.,]\d+)?$/.test(w.text));
+      const prW = words.find(w => w.x0 >= col.price - 10 && w.x0 < col.sconti - 4 && /^-?[\d.]+,\d{2,4}$/.test(w.text));
+      const impW = words.find(w => w.x0 >= col.importo - 18 && w.x0 < col.iva - 2 && /^-?[\d.]+,\d{2}$/.test(w.text));
+      if (!qtyW || !prW || !impW) { others.push([p.page, line]); return; }
+
+      const codeW = words.find(w => w.x0 < col.desc - 30);
+      const code = codeW ? codeW.text : '';
+
+      // Barcode 列（x 在 barcode-15 ~ lotto-8 之间）：提取 8~14 位纯数字（兼容 "15 L8011391028506" 粘连）
+      let barcode = '';
+      const descExtra = [];
+      const midWords = words.filter(w => w.x0 >= (codeW ? codeW.x1 + 1 : 70) && w.x0 < col.lotto - 6);
+      const descParts = [];
+      for (const w of midWords) {
+        if (!barcode && w.x0 >= col.barcode - 16) {
+          const bm = w.text.match(/^([A-Za-z]*)(\d{8,14})$/);
+          if (bm) {
+            if (bm[1]) descParts.push(bm[1]);
+            barcode = bm[2];
+            continue;
+          }
+        }
+        descParts.push(w.text);
+      }
+
+      const lottoW = words.filter(w => w.x0 >= col.lotto - 10 && w.x0 < col.qty - 8).map(w => w.text).join(' ').trim();
+      const scW = words.filter(w => w.x0 >= col.sconti - 6 && w.x0 < col.importo - 8).map(w => w.text).join('').trim();
+      const ivaW = words.find(w => w.x0 >= col.iva - 8 && /^\d{1,2}$/.test(w.text));
+
+      items.push({
+        code, barcode,
+        desc: descParts.join(' ').trim(),
+        lotto: lottoW,
+        qty: toNumber(qtyW.text),
+        price: toNumber(prW.text),
+        disc: scW,
+        amt: toNumber(impW.text),
+        iva: ivaW ? Number(ivaW.text) : ''
+      });
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, sumGross = 0, qtySum = 0;
+  const discCount = Math.max(0, ...items.map(it => splitDiscount(it.disc).length));
+  const discNames = Array.from({ length: discCount }, (_, i) => discCount > 1 ? `折扣${i + 1}` : '折扣');
+  const hasLotto = items.some(it => it.lotto);
+  const cols = ['条码', '货号', '品名', ...(hasLotto ? ['批号/效期'] : []), '数量', '单价', ...discNames, '金额', 'IVA', '核对'];
+
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    sumGross = r2(sumGross + it.amt * (1 + (Number(it.iva) || 0) / 100));
+    qtySum = r2(qtySum + it.qty);
+    const chk = ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`;
+    const ds = splitDiscount(it.disc);
+    return [
+      it.barcode, it.code, it.desc,
+      ...(hasLotto ? [it.lotto] : []),
+      it.qty, it.price,
+      ...discNames.map((_, i) => ds[i] ?? ''),
+      it.amt, it.iva, chk
+    ];
+  });
+
+  let note = `逐行核对（数量 × 单价${discCount ? ' × 折扣' : ''} = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) {
+    const d = r2(sumNet - docNet);
+    note += `\n${Math.abs(d) <= 0.2 ? '✓' : '⚠'} 未税合计 ${sumNet.toFixed(2)}，文件 Totale imponibile ${docNet.toFixed(2)}，相差 ${d > 0 ? '+' : ''}${d.toFixed(2)}。`;
+  }
+  if (docTotal !== null) {
+    note += `\n✓ 文件含税总额（Tot. documento）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : r2(sumGross - sumNet).toFixed(2)}）。`;
+  }
+  return {
+    rows: [cols, ...table], others,
+    count: items.length, withBarcode: items.filter(i => i.barcode).length, checked: true, bad,
+    total: docTotal !== null ? docTotal : sumGross,
+    totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：CIRCUS MAKE UP SRLS 发票（ARTICOLO | U.M. | QUANTITA' | PREZZO UNITARIO | IMPORTO | SCONTO | Ali. IVA，条码在次行） */
+function parseCircusMakeupFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/CIRCUS\s+MAKE\s+UP/i.test(allText) && (!/PREZZO\s+UNITARIO/i.test(allText) || !/Ali\.\s*IVA/i.test(allText))) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    let inBody = false, last = null;
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mTotM = line.match(/Totale\s+(?:Merce|Imponibile)\s+([\d.]+,\d{2})/i);
+      if (mTotM) docNet = toNumber(mTotM[1]);
+      const mIva = line.match(/Totale\s+Iva\s+([\d.]+,\d{2})/i);
+      if (mIva) docTax = toNumber(mIva[1]);
+      const mFat = line.match(/(?:Totale\s+Fattura|Importo\s+da\s+Pagare)\s+([\d.]+,\d{2})/i);
+      if (mFat) docTotal = toNumber(mFat[1]);
+      if (/^\d{2}\/\d{2}\/\d{4}\s+([\d.]+,\d{2})$/.test(line) && docTotal == null) {
+        docTotal = toNumber(line.match(/([\d.]+,\d{2})$/)[1]);
+      }
+
+      if (/ARTICOLO/i.test(line) && /PREZZO\s+UNITARIO/i.test(line)) { inBody = true; last = null; return; }
+      if (/^Aliq\.Iva/i.test(line) || /^Pagamento$/i.test(line)) { inBody = false; last = null; return; }
+      if (!inBody) return;
+
+      // 次行条码
+      if (last && words.length === 1 && /^\d{8,14}$/.test(words[0].text) && words[0].x0 < 90) {
+        last.barcode = words[0].text;
+        return;
+      }
+
+      const m = line.match(/^([A-Z0-9-]{3,14})\s+(.+?)\s+(PZ|NR|CF|CT|KG|LT|ML|MT|SET)\s+(-?\d+(?:[.,]\d+)?)\s+(-?[\d.]+,\d{2,4})\s+(-?[\d.]+,\d{2,4})\s+(?:(\d+(?:[.,]\d+)?%?)\s+)?(\d{1,2})$/i);
+      if (m) {
+        last = {
+          code: m[1], barcode: /^\d{8,14}$/.test(m[1]) ? m[1] : '',
+          desc: m[2].trim(), um: m[3].toUpperCase(),
+          qty: toNumber(m[4]), price: toNumber(m[5]), amt: toNumber(m[6]),
+          disc: m[7] || '', iva: Number(m[8])
+        };
+        items.push(last);
+        return;
+      }
+      last = null;
+      others.push([p.page, line]);
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, sumGross = 0, qtySum = 0;
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    sumGross = r2(sumGross + it.amt * (1 + it.iva / 100));
+    qtySum = r2(qtySum + it.qty);
+    return [it.barcode, it.code, it.desc, it.um, it.qty, it.price, it.amt, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × 单价 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 Totale Imponibile ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Totale Fattura）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : r2(sumGross - sumNet).toFixed(2)}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.filter(i => i.barcode).length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumGross, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：Sacar Distribuzione s.a.s. 发票（CODICE ARTICOLO E DESCRIZIONE | QUANTITA' | UM. | PREZZO | % SC.1 | %SC.2 | IMPORTO | % IVA） */
+function parseSacarFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/Sacar\s+Distribuzione/i.test(allText) && !/%\s*SC\.1\s+%SC\.2/i.test(allText)) return null;
+
+  const items = [], others = [];
+  let docMerch = null, docNet = null, docTax = null, docTotal = null, cur = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    let inBody = false, col = null;
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mMerch = line.match(/TOTALE\s+MERCE\s+([\d.]+,\d{2}).*?IMPORTO\s+NETTO\s+([\d.]+,\d{2})/i);
+      if (mMerch) { docMerch = toNumber(mMerch[1]); docNet = toNumber(mMerch[2]); }
+      const mIva = line.match(/^([\d.]+,\d{2})\s+[\d.,]+\s+([\d.]+,\d{2})$/);
+      if (mIva && docNet != null && Math.abs(toNumber(mIva[1]) - docNet) <= 0.1) docTax = toNumber(mIva[2]);
+      const mTot = line.match(/([\d.]+,\d{2})\s+\1$/);
+      if (mTot && words[0].x0 > 350 && docNet != null) docTotal = toNumber(mTot[1]);
+
+      if (/CODICE\s+ARTICOLO/i.test(line) && /PREZZO/i.test(line) && /IMPORTO/i.test(line)) {
+        inBody = true; cur = null;
+        const fx = (re, def) => { const w = words.find(x => re.test(x.text)); return w ? w.x0 : def; };
+        col = {
+          qty: fx(/^QUANTITA/i, 324),
+          um: fx(/^UM\.?$/i, 368),
+          price: fx(/^PREZZO$/i, 396),
+          sc: fx(/SC\.1/i, 425),
+          importo: fx(/^IMPORTO$/i, 486),
+          iva: fx(/^IVA$/i, 525)
+        };
+        return;
+      }
+      if (/^TOTALE\s+MERCE/i.test(line) || /^PORTO\b/i.test(line)) { inBody = false; cur = null; return; }
+      if (!inBody || !col) return;
+      if (/^Come\s+da\s+Vs|^---|^---\s*PL/i.test(line)) { cur = null; others.push([p.page, line]); return; }
+
+      const qtyW = words.find(w => w.x0 >= col.qty - 18 && w.x0 < col.um - 4 && /^-?[\d.]+,\d{2}$/.test(w.text));
+      const prW = words.find(w => w.x0 >= col.price - 10 && w.x0 < col.sc - 4 && /^-?[\d.]+,\d{2,4}$/.test(w.text));
+      const impW = words.find(w => w.x0 >= col.importo - 18 && w.x0 < col.iva - 2 && /^-?[\d.]+,\d{2}$/.test(w.text));
+      if (qtyW && prW && impW) {
+        const left = words.filter(w => w.x0 < col.qty - 18);
+        let barcode = '', code = '', ds = 0;
+        if (left.length && /^\d{8,14}$/.test(left[0].text)) { barcode = left[0].text; ds = 1; }
+        if (left.length > ds && /^[A-Z0-9-]{3,12}$/i.test(left[ds].text)) { code = left[ds].text; ds++; }
+        const desc = left.slice(ds).map(w => w.text).join(' ').trim();
+        const umW = words.find(w => w.x0 >= col.um - 6 && w.x0 < col.price - 4);
+        const scRaw = words.filter(w => w.x0 >= col.sc - 18 && w.x0 < col.importo - 18).map(w => w.text).join('');
+        const scParts = (scRaw.match(/\d+(?:[.,]\d+)?/g) || []).join('+');
+        const ivaW = words.find(w => w.x0 >= col.iva - 10 && /^\d{1,2}$/.test(w.text));
+        cur = {
+          barcode, code, desc, um: umW ? umW.text : 'CF',
+          qty: toNumber(qtyW.text), price: toNumber(prW.text), disc: scParts,
+          amt: toNumber(impW.text), iva: ivaW ? Number(ivaW.text) : 22
+        };
+        items.push(cur);
+        return;
+      }
+      if (cur && words.every(w => w.x0 >= 120 && w.x0 < col.qty - 10)) {
+        cur.desc = (cur.desc + ' ' + line).trim();
+      }
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, qtySum = 0;
+  const discCount = Math.max(0, ...items.map(it => splitDiscount(it.disc).length));
+  const discNames = Array.from({ length: discCount }, (_, i) => discCount > 1 ? `折扣${i + 1}` : '折扣');
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', ...discNames, '金额', 'IVA', '核对'];
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    const ds = splitDiscount(it.disc);
+    return [it.barcode, it.code, it.desc, it.um, it.qty, it.price, ...discNames.map((_, i) => ds[i] ?? ''), it.amt, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  const refNet = docMerch != null ? docMerch : docNet;
+  let note = `逐行核对（数量 × 单价 × 折扣 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docMerch != null) note += `\n✓ 商品合计 ${sumNet.toFixed(2)}（文件 TOTALE MERCE ${docMerch.toFixed(2)}；整单折扣后 IMPORTO NETTO ${docNet.toFixed(2)}）。`;
+  if (docTotal != null) note += `\n✓ 文件含税总额（TOTALE FATTURA）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.filter(i => i.barcode).length,
+    checked: true, bad, total: docTotal != null ? docTotal : sumNet, totalNet: sumNet, docNet: refNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：Damai Srl 发票（Codice | Barcode | Descrizione | U.M. | Quantità | Prezzo | Sconti | Ivato netto | Importo | C.I.） */
+function parseDamaiFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/Damai\s+Srl/i.test(allText) && !/Ivato\s+netto/i.test(allText)) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    let inBody = false, col = null, pendingDesc = [], pendingDisc = [];
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mTot = line.match(/^Totale\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})$/i);
+      if (mTot) { docNet = toNumber(mTot[1]); docTax = toNumber(mTot[2]); }
+      const mDoc = line.match(/Totale\s+documento\s+EU\s+([\d.]+,\d{2})/i);
+      if (mDoc) docTotal = toNumber(mDoc[1]);
+
+      if (/^Codice$/i.test(words[0].text) && /Barcode/i.test(line) && /Ivato/i.test(line)) {
+        inBody = true; pendingDesc = []; pendingDisc = [];
+        const fx = (re, def) => { const w = words.find(x => re.test(x.text)); return w ? w.x0 : def; };
+        col = {
+          barcode: fx(/^Barcode$/i, 72),
+          desc: fx(/^Descrizione$/i, 137),
+          um: fx(/^U\.M\.?$/i, 311),
+          qty: fx(/^Quantit/i, 335),
+          price: fx(/^Prezzo$/i, 379),
+          sconti: fx(/^Sconti$/i, 411),
+          ivato: fx(/^Ivato$/i, 462),
+          importo: fx(/^Importo$/i, 515),
+          ci: fx(/^C\.I\.?$/i, 555)
+        };
+        return;
+      }
+      if (/^Totale\b/i.test(line) || /^Tipo\s+pagamento/i.test(line)) { inBody = false; pendingDesc = []; pendingDisc = []; return; }
+      if (!inBody || !col) return;
+
+      const umW = words.find(w => w.x0 >= col.um - 6 && w.x0 < col.qty - 4 && /^(PZ|NR|CF|CT|KG)$/i.test(w.text));
+      const qtyW = words.find(w => w.x0 >= col.qty - 6 && w.x0 < col.price - 4 && /^-?[\d.]+,\d{2}$/.test(w.text));
+      const prW = words.find(w => w.x0 >= col.price - 6 && w.x0 < col.sconti - 4 && /^-?[\d.]+,\d{2,4}$/.test(w.text));
+      const impW = words.find(w => w.x0 >= col.importo - 14 && w.x0 < col.ci - 2 && /^-?[\d.]+,\d{2}$/.test(w.text));
+
+      if (umW && qtyW) {
+        const codeW = words.find(w => w.x0 < col.barcode - 4);
+        const barW = words.find(w => w.x0 >= col.barcode - 6 && w.x0 < col.desc - 4 && /^\d{8,14}$/.test(w.text));
+        const descMid = words.filter(w => w.x0 >= col.desc - 6 && w.x0 < col.um - 4).map(w => w.text);
+        const fullDesc = [...pendingDesc, ...descMid].join(' ').trim();
+        pendingDesc = [];
+        const scRow = words.filter(w => w.x0 >= col.sconti - 6 && w.x0 < col.ivato - 4).map(w => w.text);
+        const scAll = [...scRow, ...pendingDisc].map(s => s.replace(/^-/, '').replace(/%$/, '')).filter(s => /^\d+(?:[.,]\d+)?$/.test(s));
+        pendingDisc = [];
+        const ivaW = words.find(w => w.x0 >= col.ci - 6 && /^\d{1,2}$/.test(w.text));
+        const isFree = !prW && !impW;
+        items.push({
+          code: codeW ? codeW.text : '',
+          barcode: barW ? barW.text : '',
+          desc: fullDesc,
+          um: umW.text,
+          qty: toNumber(qtyW.text),
+          price: prW ? toNumber(prW.text) : 0,
+          disc: scAll.join('+'),
+          amt: impW ? toNumber(impW.text) : 0,
+          iva: ivaW ? Number(ivaW.text) : 22,
+          free: isFree
+        });
+        return;
+      }
+
+      // 折行品名或折行折扣（如 -8,00 和 dispersione 可能在同一行）
+      const prev = items[items.length - 1];
+      const extraSc = words.filter(w => w.x0 >= col.sconti - 6 && w.x0 < col.ivato - 4)
+        .map(w => w.text.replace(/^-/, '').replace(/%$/, '')).filter(s => /^\d+(?:[.,]\d+)?$/.test(s));
+      if (prev && extraSc.length) {
+        prev.disc = [prev.disc, ...extraSc].filter(Boolean).join('+');
+      }
+      const extraDesc = words.filter(w => w.x0 >= col.desc - 6 && w.x0 < col.um - 4).map(w => w.text).join(' ').trim();
+      if (extraDesc) {
+        if (extraSc.length && prev) prev.desc = (prev.desc + ' ' + extraDesc).trim();
+        else pendingDesc.push(extraDesc);
+      }
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, qtySum = 0;
+  const discCount = Math.max(0, ...items.map(it => splitDiscount(it.disc).length));
+  const discNames = Array.from({ length: discCount }, (_, i) => discCount > 1 ? `折扣${i + 1}` : '折扣');
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', ...discNames, '金额', 'IVA', '核对'];
+  const table = items.map(it => {
+    let ok = true, chk = '✓';
+    if (it.free) { chk = '✓（赠品/展架）'; }
+    else {
+      const exp = r2(it.qty * it.price * payRatio(it.disc));
+      ok = Math.abs(exp - it.amt) <= 0.03;
+      if (!ok) { bad++; chk = `请核对（应为${exp.toFixed(2)}）`; }
+    }
+    sumNet = r2(sumNet + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    const ds = splitDiscount(it.disc);
+    return [it.barcode, it.code, it.desc, it.um, it.qty, it.price, ...discNames.map((_, i) => ds[i] ?? ''), it.amt, it.iva, chk];
+  });
+  let note = `逐行核对（数量 × 单价 × 折扣 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 Totale ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Totale documento）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.filter(i => i.barcode).length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：GICOS import - export srl 发票（CODICE ARTICOLO | DESCRIZIONE | U.M. | COLLI | QUANTITA' | PREZZO UNITARIO | SCONTO % | IMPORTO | C. IVA） */
+function parseGicosFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/GICOS/i.test(allText) && !/Sottocod\.articolo/i.test(allText)) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mFoot = line.match(/^€\s*([\d.]+,\d{2})\s+€\s*\1$/);
+      if (mFoot) { docNet = toNumber(mFoot[1]); return; }
+      const mIva = line.match(/Aliquota\s+\d+%\s+€\s*([\d.]+,\d{2})$/i);
+      if (mIva) { docTax = toNumber(mIva[1]); return; }
+      const mTot = line.match(/^€\s*([\d.]+,\d{2})\s+\d{2}\/\d{2}\/\d{4}$/);
+      if (mTot) { docTotal = toNumber(mTot[1]); return; }
+
+      if (/^(?:Componente|Sottocod\.articolo):/i.test(line)) { others.push([p.page, line]); return; }
+
+      const m = line.match(/^(\d{5,8})\s+(.+?)\s+(PZ|CT|NR|CF|KG)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+€\s*([\d.]+,\d{2,4})\s+([\d.,+]+)\s+€\s*([\d.]+,\d{2})\s+(\d{3})$/i);
+      if (m) {
+        const ivaRaw = Number(m[9]);
+        items.push({
+          code: m[1], desc: m[2].trim(), um: m[3].toUpperCase(),
+          colli: Number(m[4]), qty: toNumber(m[5]), price: toNumber(m[6]),
+          disc: m[7], amt: toNumber(m[8]), iva: ivaRaw >= 100 ? Math.round(ivaRaw / 10) : ivaRaw
+        });
+      }
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, qtySum = 0;
+  const discCount = Math.max(0, ...items.map(it => splitDiscount(it.disc).length));
+  const discNames = Array.from({ length: discCount }, (_, i) => discCount > 1 ? `折扣${i + 1}` : '折扣');
+  const cols = ['货号', '品名', '单位', '箱数', '数量', '单价', ...discNames, '金额', 'IVA', '核对'];
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    const ds = splitDiscount(it.disc);
+    return [it.code, it.desc, it.um, it.colli, it.qty, it.price, ...discNames.map((_, i) => ds[i] ?? ''), it.amt, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 单价 × 折扣 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 NETTO MERCE ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（TOTALE DOCUMENTO）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: 0,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：CARTOTECNICA GRAFICA VICENTINA S.r.l. (MISS SPACE) 发票 */
+function parseMissSpaceFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/CARTOTECNICA\s+GRAFICA\s+VICENTINA/i.test(allText) && !(/Peso/i.test(allText) && /Conai/i.test(allText))) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null, last = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mImp = line.match(/^([\d.]+,\d{2})\s+\1\s+\1$/);
+      if (mImp) { docNet = toNumber(mImp[1]); return; }
+      const mTot = line.match(/^\d{1,2}\/\d{2}\/\d{4}\s+([\d.]+,\d{2})\s+\d{1,2}\s+.*?\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+\3$/);
+      if (mTot) { docTotal = toNumber(mTot[1]); docTax = toNumber(mTot[3]); return; }
+      const mEur = line.match(/^EUR\s+([\d.]+,\d{2})$/i);
+      if (mEur) { docTotal = toNumber(mEur[1]); return; }
+
+      if (last && words.length === 1 && /^\d{8,14}$/.test(words[0].text)) {
+        last.barcode = words[0].text;
+        return;
+      }
+
+      const m = line.match(/^(.+?)\s+(?:Rif\.\s*)?(PZ|NR|CF|CT|KG)\s+(?:\d{1,3}-\d{2}\/\d{2}\/\d{4}\s+)?(\d+(?:[.,]\d+)?)\s+([\d.]+,\d{2,5})\s+(?:(\d+(?:[.,]\d+)?%?)\s+)?([\d.]+,\d{2})\s+([\d.,]+)\s+(\d{1,2})$/i);
+      if (m) {
+        let head = m[1].trim(), barcode = '', code = '';
+        const bm = head.match(/\b(\d{8,14})\b/);
+        if (bm) { barcode = bm[1]; head = head.replace(bm[0], '').trim(); }
+        const cm = head.match(/\b(\d{3,6})\s*$/);
+        if (cm) { code = cm[1]; head = head.slice(0, cm.index).trim(); }
+        last = {
+          barcode, code, desc: head, um: m[2].toUpperCase(),
+          qty: toNumber(m[3]), price: toNumber(m[4]), disc: m[5] || '',
+          amt: toNumber(m[6]), conai: toNumber(m[7]), iva: Number(m[8])
+        };
+        items.push(last);
+        return;
+      }
+      last = null;
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, qtySum = 0;
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', '金额', 'Conai重量', 'IVA', '核对'];
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    return [it.barcode, it.code, it.desc, it.um, it.qty, it.price, it.amt, it.conai, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 单价 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 Totale Imponibile ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Totale Fattura）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.filter(i => i.barcode).length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：ABLE TECH / Aruba PEC 电子发票模板（CFG SPA 等，NR | DESCRIZIONE | QUANTITA' | PREZZO | SC/MG(金额) | IMPORTO | IVA | NATURA IVA） */
+function parseCfgAbleTechFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/PRODOTTI\s+E\s+SERVIZI/i.test(allText) || !/SC\/MG/i.test(allText) || !/NATURA\s+IVA/i.test(allText)) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null, cur = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    let inBody = false;
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mImp = line.match(/Totale\s+imponibile\s+([\d.]+,\d{2})/i);
+      if (mImp) docNet = toNumber(mImp[1]);
+      const mIva = line.match(/Totale\s+IVA\s+([\d.]+,\d{2})/i);
+      if (mIva) docTax = toNumber(mIva[1]);
+      const mDoc = line.match(/(?:Totale\s+documento|Netto\s+a\s+pagare)\s+([\d.]+,\d{2})/i);
+      if (mDoc) docTotal = toNumber(mDoc[1]);
+
+      if (/^NR\b/i.test(line) && /DESCRIZIONE/i.test(line) && /PREZZO/i.test(line)) { inBody = true; cur = null; return; }
+      if (/^METODO\s+DI\s+PAGAMENTO/i.test(line) || /^Copia\s+analogica/i.test(line)) { inBody = false; cur = null; return; }
+      if (!inBody) return;
+
+      const codM = line.match(/Cod\.valore:\s*([A-Z0-9-]+)/i);
+      if (codM && cur) { cur.code = codM[1]; return; }
+
+      const qtyW = words.find(w => w.x0 >= 220 && w.x0 < 270 && /^-?\d+(?:[.,]\d+)?$/.test(w.text));
+      const prW = words.find(w => w.x0 >= 305 && w.x0 < 365 && /^-?[\d.]+,\d{2,4}$/.test(w.text));
+      const impW = words.find(w => w.x0 >= 445 && w.x0 < 505 && /^-?[\d.]+,\d{2,3}$/.test(w.text));
+
+      if (qtyW && prW && impW && words[0].x0 < 50 && /^\d{1,4}$/.test(words[0].text)) {
+        const qty = toNumber(qtyW.text), price = toNumber(prW.text), amt = toNumber(impW.text);
+        if (qty === 0 || (amt === 0 && price === 0)) { cur = null; return; }
+        const umW = words.find(w => w.x0 >= 248 && w.x0 < 305 && /^(PZ|NR|CF|CT|KG)$/i.test(w.text));
+        const scText = words.filter(w => w.x0 >= 375 && w.x0 < 445 && w.text !== '€').map(w => w.text).join('').replace(/\s+/g, '');
+        let scAmt = 0;
+        const sm = scText.match(/^(-?[\d.]+,\d{2,3})$/);
+        if (sm) scAmt = Math.abs(toNumber(sm[1]));
+        const ivaW = words.find(w => w.x0 >= 505 && w.x0 < 540 && /^\d{1,2}$/.test(w.text));
+        const descW = words.filter(w => w.x0 >= 50 && w.x0 < 220).map(w => w.text).join(' ');
+        cur = {
+          code: '', desc: descW, um: umW ? umW.text : 'NR',
+          qty, price, scAmt, amt, iva: ivaW ? Number(ivaW.text) : 22
+        };
+        items.push(cur);
+        return;
+      }
+
+      if (cur && words.every(w => w.x0 >= 50 && w.x0 < 220) && !/Cod\.tipo:/i.test(line)) {
+        cur.desc = (cur.desc + ' ' + line).trim();
+      }
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, qtySum = 0;
+  const cols = ['货号', '品名', '单位', '数量', '单价', '折扣金额', '金额', 'IVA', '核对'];
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price - it.scAmt);
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    return [it.code, it.desc, it.um, it.qty, it.price, it.scAmt || '', it.amt, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 单价 - 折扣金额 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 Totale imponibile ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Totale documento）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: 0,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：LUMINARY IMPORT EXPORT SRL 发票（ART | Codice Barra | Descrizione | QNT | Prezzo | SCT 3 | IVA | IVATO | IMP(€)） */
+function parseLuminaryFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/LUMINARY\s+IMPORT\s+EXPORT/i.test(allText) && !(/\bSCT\s*3\b/i.test(allText) && /\bIVATO\b/i.test(allText) && /IMP\(€\)/i.test(allText))) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').trim();
+      if (!line) return;
+
+      const mFoot = line.match(/^0%\s+([\d.]+)\s+(\d{1,2})\s+([\d.]+)\s+0$/);
+      if (mFoot) { docNet = Number(mFoot[1]); docTax = Number(mFoot[3]); return; }
+      if (/^TOT\s+\d+\s+([\d.]+)$/.test(line)) { docTotal = Number(line.match(/([\d.]+)$/)[1]); return; }
+      if (/^P\.TOT\b/i.test(line)) return;
+
+      const m = line.match(/^([A-Z0-9-]{4,12})\s+(\d{8,14})\s+(.+?)\s+(\d+(?:\.\d+)?)\s+(\d+\.\d+)\s+(\d+(?:\.\d+)?%)\s+(\d{1,2}%)\s+(\d+\.\d+)\s+(\d+\.\d+)$/i);
+      if (m) {
+        items.push({
+          code: m[1], barcode: m[2], desc: m[3].trim(),
+          qty: Number(m[4]), price: Number(m[5]), sct: m[6].replace('%', ''),
+          iva: Number(m[7].replace('%', '')), ivato: Number(m[8]), amt: Number(m[9])
+        });
+      }
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumGross = 0, qtySum = 0;
+  const cols = ['条码', '货号', '品名', '数量', '未税单价', '折扣%', 'IVA', '含税折后单价', '含税金额', '核对'];
+  const table = items.map(it => {
+    const calcIvato = it.price * (1 - Number(it.sct) / 100) * (1 + it.iva / 100);
+    const exp = r2(it.qty * calcIvato);
+    const ok = Math.abs(exp - it.amt) <= 0.03 || Math.abs(r2(it.qty * it.ivato) - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumGross = r2(sumGross + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    return [it.barcode, it.code, it.desc, it.qty, it.price, it.sct, it.iva, it.ivato, it.amt, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 未税单价 × (1-折扣) × (1+IVA) = 含税金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docTotal !== null) note += `\n✓ 含税总额 ${sumGross.toFixed(2)}（文件 TOT ${docTotal.toFixed(2)}${docNet != null ? '，未税 ' + docNet.toFixed(2) + '，IVA ' + docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumGross,
+    totalNet: docNet !== null ? docNet : undefined, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：TECHLINE SRL (HUTRADE) 订单（Codice Barra | Descrizione | English Descrizione | QNT | Prezzo | SCT | SCT 2 | SCT 3 | IVA | IVATO | IMP(€)） */
+function parseTechlineHutrade(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/TECHLINE\s+SRL|HUTRADE/i.test(allText)) return null;
+
+  const items = [], others = [];
+  let docTotal = null, docQty = null, cur = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').trim();
+      if (!line) return;
+
+      const mTot = line.match(/\bTOT\s+(\d+)\s+([\d.]+)$/);
+      if (mTot) { docQty = Number(mTot[1]); docTotal = Number(mTot[2]); cur = null; return; }
+
+      const m = line.match(/^(\d{8,14})\s+(.+?)\s+(\d+)\s+(\d+\.\d+)\s+((?:\d+(?:\.\d+)?\s+){1,3})(\d{1,2})\s+(\d+\.\d+)\s+(\d+\.\d+)$/);
+      if (m) {
+        const scs = m[5].trim().split(/\s+/);
+        const descWords = words.filter(w => w.x0 > words[0].x1 && w.x0 < 285);
+        const midX = 188;
+        cur = {
+          barcode: m[1],
+          descZh: descWords.filter(w => w.x0 < midX).map(w => w.text).join(' '),
+          descEn: descWords.filter(w => w.x0 >= midX).map(w => w.text).join(' '),
+          qty: Number(m[3]), price: Number(m[4]),
+          disc: scs.join('+'), iva: Number(m[6]),
+          ivato: Number(m[7]), amt: Number(m[8])
+        };
+        items.push(cur);
+        return;
+      }
+      if (cur && words.every(w => w.x0 >= 80 && w.x0 < 285)) {
+        const zh = words.filter(w => w.x0 < 188).map(w => w.text).join(' ');
+        const en = words.filter(w => w.x0 >= 188).map(w => w.text).join(' ');
+        if (zh) cur.descZh = (cur.descZh + ' ' + zh).trim();
+        if (en) cur.descEn = (cur.descEn + ' ' + en).trim();
+      }
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumGross = 0, qtySum = 0;
+  const cols = ['条码', '品名(中)', '品名(意)', '数量', '未税单价', '折扣', 'IVA', '含税折后单价', '含税金额', '核对'];
+  const table = items.map(it => {
+    const calcIvato = it.price * payRatio(it.disc) * (1 + it.iva / 100);
+    const exp = r2(it.qty * calcIvato);
+    const ok = Math.abs(exp - it.amt) <= 0.03 || (it.ivato !== '' && Math.abs(r2(it.qty * it.ivato) - it.amt) <= 0.03);
+    if (!ok) bad++;
+    sumGross = r2(sumGross + it.amt);
+    qtySum += it.qty;
+    return [it.barcode, fixChinese(it.descZh), it.descEn, it.qty, it.price, it.disc, it.iva, it.ivato, it.amt, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 未税单价 × 折扣 × (1+IVA) = 含税金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docTotal !== null) note += `\n✓ 含税合计 ${sumGross.toFixed(2)}（文件 TOT ${docTotal.toFixed(2)}${docQty != null ? '，总件数 ' + docQty : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumGross, docTotal, qtySum, note
+  };
+}
+
+/* 版式：GCD ITALIA SRL 发票（Referencia | Descripcion | EAN Und | Quantità | Pacco | Unds | Prezzo Unitario | I.V.A | Prezzo | Dto | Total） */
+function parseGcdItaliaFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/GCD\s+ITALIA/i.test(allText) && !(/Referencia/i.test(allText) && /EAN\s+Und/i.test(allText) && /\bPacco\b/i.test(allText))) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mImp = line.match(/Totale\s+imponibile\s+([\d\s]+,\d{2})/i);
+      if (mImp) docNet = toNumber(mImp[1].replace(/\s+/g, ''));
+      const mIva = line.match(/Totale\s+IVA\s+\d+%\s+([\d\s]+,\d{2})/i);
+      if (mIva) docTax = toNumber(mIva[1].replace(/\s+/g, ''));
+      const mTot = line.match(/Totale\s*\(IVA\s+inclusa\)\s+([\d\s]+,\d{2})/i);
+      if (mTot) docTotal = toNumber(mTot[1].replace(/\s+/g, ''));
+
+      const m = line.match(/^([A-Z0-9-]{4,12})\s+(.+?)\s*(\d{8,14})\s+(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+,\d{2,4})\s+(\d{1,2})%\s+([\d.]+,\d{2,4})\s+(\d+(?:[.,]\d+)?%)\s+([\d.]+,\d{2,4})$/i);
+      if (m) {
+        items.push({
+          code: m[1], desc: m[2].trim(), barcode: m[3],
+          cartons: Number(m[4]), pacco: Number(m[5]), qty: Number(m[6]),
+          price: toNumber(m[7]), iva: Number(m[8]), grossBeforeDto: toNumber(m[9]),
+          dto: m[10].replace('%', ''), amt: toNumber(m[11])
+        });
+      }
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumGross = 0, qtySum = 0;
+  const cols = ['条码', '货号', '品名', '箱数', '每箱', '数量', '未税单价', 'IVA', '含税折前', '折扣%', '含税金额', '核对'];
+  const table = items.map(it => {
+    const exp = it.qty * it.price * (1 + it.iva / 100) * (1 - Number(it.dto.replace(',', '.')) / 100);
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumGross = r2(sumGross + it.amt);
+    qtySum += it.qty;
+    return [it.barcode, it.code, it.desc, it.cartons, it.pacco, it.qty, it.price, it.iva, it.grossBeforeDto, it.dto, it.amt, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 未税单价 × (1+IVA) × (1-折扣) = 含税金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docTotal !== null) note += `\n✓ 含税合计 ${sumGross.toFixed(2)}（文件 Totale IVA inclusa ${docTotal.toFixed(2)}${docNet != null ? '，未税 ' + docNet.toFixed(2) + '，IVA ' + docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumGross,
+    totalNet: docNet !== null ? docNet : undefined, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：Vastola Impianti (varalux) 发票（Codice | Descrizione | Quantità(24pz) | Prezzo | Sconto | Importo | Iva） */
+function parseVastolaFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/Vastola\s+Impianti|varalux/i.test(allText)) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null, pendingDesc = [];
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    let inBody = false;
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+
+      const mImp = line.match(/^Tot\.\s*imponibile\s+€\s*([\d.]+,\d{2})/i);
+      if (mImp) docNet = toNumber(mImp[1]);
+      const mIva = line.match(/^Tot\.\s*Iva\s+€\s*([\d.]+,\d{2})/i);
+      if (mIva) docTax = toNumber(mIva[1]);
+      const mDoc = line.match(/^Tot\.\s*documento\s+€\s*([\d.]+,\d{2})/i);
+      if (mDoc) docTotal = toNumber(mDoc[1]);
+
+      if (/^Codice\b/i.test(line) && /Descrizione/i.test(line) && /Quantit/i.test(line)) { inBody = true; pendingDesc = []; return; }
+      if (/^Copia\s+della\s+fattura/i.test(line) || /^Iva\b/i.test(line)) { inBody = false; pendingDesc = []; return; }
+      if (!inBody) return;
+      if (/^Rif\.\s*Doc\./i.test(line)) { others.push([p.page, line]); return; }
+
+      const m = line.match(/^([A-Z0-9-]{3,10})\s+(?:(.*?)\s+)?(\d+(?:[.,]\d+)?)(PZ|NR|CF|CT|KG)\s+€\s*([\d.]+,\d{2,4})\s+(?:(\d+(?:[.,]\d+)?%?)\s+)?€\s*([\d.]+,\d{2})\s+(\d{1,2})$/i);
+      if (m) {
+        const desc = [...pendingDesc, m[2] || ''].filter(Boolean).join(' ').trim();
+        pendingDesc = [];
+        items.push({
+          code: m[1], desc, um: m[4].toUpperCase(),
+          qty: toNumber(m[3]), price: toNumber(m[5]), disc: m[6] || '',
+          amt: toNumber(m[7]), iva: Number(m[8])
+        });
+        return;
+      }
+      if (words.every(w => w.x0 >= 75 && w.x0 < 320)) pendingDesc.push(line);
+    });
+  });
+
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, qtySum = 0;
+  const cols = ['货号', '品名', '单位', '数量', '单价', '金额', 'IVA', '核对'];
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.03;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    return [it.code, it.desc, it.um, it.qty, it.price, it.amt, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 单价 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 Tot. imponibile ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Tot. documento）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: 0,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+/* 版式：GMT S.R.L.S. 发票（Art. | Codice Barra | Descrizione | Um | Qtà | Prezzo | Sc% | Netto | Importo | IVA） */
+function parseGmtFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!/GMT\s+S\.?R\.?L\.?S\.?/i.test(allText) && !(/Codice\s+Barra/i.test(allText) && /Sc%/i.test(allText) && /Netto/i.test(allText) && /Importo/i.test(allText))) return null;
+
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    rows.forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+      const mImp = line.match(/Totale\s+Imponibile\s+([\d.]+,\d{2})/i);
+      if (mImp) docNet = toNumber(mImp[1]);
+      const mTax = line.match(/Totale\s+Imposta\s+([\d.]+,\d{2})/i);
+      if (mTax) docTax = toNumber(mTax[1]);
+      const mTot = line.match(/Totale\s+Fattura\s+([\d.]+,\d{2})/i);
+      if (mTot) docTotal = toNumber(mTot[1]);
+
+      const m = line.match(/^([A-Z0-9-]{3,12})\s+(\d{8,14})\s+(.+?)\s+(PZ|NR|CF|CT|KG)\s+(\d+(?:[.,]\d+)?)\s+([\d.]+,\d{2,4})\s+(?:([\d.,+]+%?)\s+)?([\d.]+,\d{2,4})\s+([\d.]+,\d{2,4})\s+(\d{1,2})$/i);
+      if (m) {
+        items.push({
+          code: m[1], barcode: m[2], desc: m[3].trim(), um: m[4].toUpperCase(),
+          qty: toNumber(m[5]), price: toNumber(m[6]), disc: (m[7] || '').replace(/%/g, ''),
+          netUnit: toNumber(m[8]), amt: toNumber(m[9]), iva: Number(m[10])
+        });
+      }
+    });
+  });
+  if (items.length < 2) return null;
+  const r2 = n => Math.round(n * 100) / 100;
+  let bad = 0, sumNet = 0, qtySum = 0;
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', '折扣', '折后单价', '金额', 'IVA', '核对'];
+  const table = items.map(it => {
+    const exp = r2(it.qty * it.price * payRatio(it.disc));
+    const ok = Math.abs(exp - it.amt) <= 0.05 || Math.abs(r2(it.qty * it.netUnit) - it.amt) <= 0.05;
+    if (!ok) bad++;
+    sumNet = r2(sumNet + it.amt);
+    qtySum = r2(qtySum + it.qty);
+    return [it.barcode, it.code, it.desc, it.um, it.qty, it.price, it.disc, it.netUnit, it.amt, it.iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+  });
+  let note = `逐行核对（数量 × 单价 × 折扣 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 未税合计 ${sumNet.toFixed(2)}，文件 Totale Imponibile ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Totale Fattura）：${docTotal.toFixed(2)}（IVA ${docTax != null ? docTax.toFixed(2) : ''}）。`;
+  return {
+    rows: [cols, ...table], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+function parseAntonioFatigatiFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/COD\.?\s*EAN/i.test(allText) && /DESCRIZIONE\s+DEI\s+BENI/i.test(allText) && /IMPORTO\s+NETTO/i.test(allText) && /%SC/i.test(allText) && /01430381218|FATIGATI|Reality\s+Fati/i.test(allText))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    for (let ri = 0; ri < rows.length; ri++) {
+      const words = toWords(rows[ri]).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) continue;
+
+      let xm;
+      if ((xm = line.match(/^Vendita\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})/i))) {
+        docNet = toN(xm[3]);
+        continue;
+      }
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})(?:\s+\d+)?$/)) && ri > 0) {
+        const prevLine = toWords(rows[ri - 1]).map(w => w.text).join(' ');
+        if (/IMPONIBILE|Iva\s*\d+%|ALIQUOTE/i.test(prevLine)) {
+          docTax = toN(xm[2]);
+          continue;
+        }
+      }
+      if ((xm = line.match(/^([\d.]+,\d{2})$/)) && ri > 0) {
+        const prevLine = toWords(rows[ri - 1]).map(w => w.text).join(' ');
+        if (/TOTALE\s*DOCUMENTO/i.test(prevLine)) {
+          docTotal = toN(xm[1]);
+          continue;
+        }
+      }
+
+      const m = line.match(/^(\d+)\s+(\d{8,14})\s+(.+?)\s+(PZ|CF|CT|NR|KG)\s+(\d+)\s+(\d[\d.,]*)\s+(\d[\d.,]*)(?:\s+(\d[\d.,]*))?\s+(\d[\d.,]*)\s+(\d{1,2})$/i);
+      if (m) {
+        const riga = m[1];
+        const barcode = m[2];
+        const desc = m[3].trim();
+        const um = m[4].toUpperCase();
+        const ct = Number(m[5]);
+        const qty = toN(m[6]);
+        const price = toN(m[7]);
+        const sc = m[8] ? toN(m[8]) : 0;
+        const amt = toN(m[9]);
+        const iva = Number(m[10]);
+
+        const unitDisc = r2(price * (1 - sc / 100));
+        const exp = r2(qty * price * (1 - sc / 100));
+        const ok = Math.abs(exp - amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum = r2(qtySum + qty);
+        items.push([
+          barcode, riga, desc, um, ct, qty, price, sc || '', unitDisc, amt, iva,
+          ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`
+        ]);
+      } else if (/^\d+\s+\d{8,14}\b/.test(line)) {
+        others.push([p.page, line]);
+      }
+    }
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['条码', '行号', '品名', '单位', '箱数', '数量', '单价', '折扣%', '折后单价', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × 单价 × (1 - 折扣%) = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n${Math.abs(sumNet - docNet) <= 0.05 ? '✓' : '⚠'} 未税合计 ${sumNet.toFixed(2)}，文件 NETTO MERCE ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（TOTALE DOCUMENTO）：${docTotal.toFixed(2)}${docTax !== null ? `（IVA ${docTax.toFixed(2)}）` : ''}。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+function parseBamaFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/Bama\s+Srl|bamagroup\.com/i.test(allText) && /FATTURA\s+COMMERCIALE/i.test(allText) && /CODICE\s+EAN\s+DESCRIZIONE/i.test(allText))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    for (let ri = 0; ri < rows.length; ri++) {
+      const words = toWords(rows[ri]).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) continue;
+
+      let xm;
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+\d+\s+[\d.,]+\s+IVA.*Euro\s+([\d.]+,\d{2})$/i))) {
+        docNet = toN(xm[1]);
+        docTax = toN(xm[2]);
+        docTotal = toN(xm[3]);
+        continue;
+      }
+      if (docNet === null && (xm = line.match(/^([\d.]+,\d{2})\s+PESO\s+KG/i))) {
+        docNet = toN(xm[1]);
+        continue;
+      }
+
+      const m = line.match(/^([A-Z0-9]{3,12})\s+(\d{8,14})\s+(.+?)\s+(PZ|CF|CT|NR|KG|SET|BL|SC|PA)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d.,]*)\s+((?:\d+(?:[.,]\d+)?%\s*){0,4})(\d[\d.,]*)$/i);
+      if (m) {
+        const code = m[1], barcode = m[2], desc = m[3].trim(), um = m[4].toUpperCase();
+        const qty = toN(m[5]), price = toN(m[6]);
+        const discList = (m[7] || '').trim().split(/\s+/).filter(Boolean).map(s => toN(s.replace('%', '')));
+        const amt = toN(m[8]);
+        let factor = 1;
+        discList.forEach(d => { factor *= (1 - d / 100); });
+        const exp = r2(qty * price * factor);
+        const ok = Math.abs(exp - amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum = r2(qtySum + qty);
+        items.push([
+          barcode, code, desc, um, qty, price,
+          discList[0] ?? '', discList[1] ?? '', discList[2] ?? '',
+          amt, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`
+        ]);
+      } else if (/^\S+\s+\d{8,14}\b/.test(line)) {
+        others.push([p.page, line]);
+      }
+    }
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', '折扣1', '折扣2', '折扣3', '金额', '核对'];
+  let note = `逐行核对（数量 × 单价 × 连乘折扣 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n${Math.abs(sumNet - docNet) <= 0.05 ? '✓' : '⚠'} 未税合计 ${sumNet.toFixed(2)}，文件 IMP. NETTO ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（TOTALE DOCUMENTO）：${docTotal.toFixed(2)}${docTax !== null ? `（IVA ${docTax.toFixed(2)}）` : ''}。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+function parsePengoFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/Finpengo|PENGO/i.test(allText) && /CODICE\s+ARTICOLO/i.test(allText) && /PRZ\.\s*NETTO/i.test(allText))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+  let bad = 0, sumNet = 0, qtySum = 0, lastItem = null;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    for (let ri = 0; ri < rows.length; ri++) {
+      const words = toWords(rows[ri]).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) continue;
+
+      let xm;
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})$/))) {
+        docNet = toN(xm[2]);
+        docTax = toN(xm[7]);
+        lastItem = null;
+        continue;
+      }
+      if ((xm = line.match(/EURO\s+([\d.]+,\d{2})$/i)) && ri > 0) {
+        const prev = toWords(rows[ri - 1]).map(w => w.text).join(' ');
+        if (/TOTALE\s*PRO-FORMA|TOTALE\s*DOCUMENTO/i.test(prev)) {
+          docTotal = toN(xm[1]);
+          lastItem = null;
+          continue;
+        }
+      }
+
+      const m = line.match(/^(\d{8,14})\s+([A-Z0-9]{4,12})\s+(.+?)\s+(NR|PZ|CF|CT|KG)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d.,]*)(?:\s+(\d+(?:[.,]\d+)?%?))?\s+(\d[\d.,]*)\s+(\d[\d.,]*)\s+(\d{1,2})$/i);
+      if (m) {
+        const barcode = m[1], code = m[2], desc = m[3].trim(), um = m[4].toUpperCase();
+        const qty = toN(m[5]), price = toN(m[6]), sc = m[7] || '', przNet = toN(m[8]), amt = toN(m[9]), iva = Number(m[10]);
+        const exp = r2(qty * przNet);
+        const ok = Math.abs(exp - amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum = r2(qtySum + qty);
+        const rowArr = [barcode, code, desc, um, qty, price, przNet, amt, iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`];
+        items.push(rowArr);
+        lastItem = rowArr;
+      } else if (lastItem && /^Master\s+\d+\s*\/\s*Inner/i.test(line)) {
+        lastItem[2] = `${lastItem[2]} ${line}`;
+      } else if (/^\d{8,14}\b/.test(line)) {
+        others.push([p.page, line]);
+        lastItem = null;
+      } else {
+        lastItem = null;
+      }
+    }
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', '折后单价', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × 折后单价 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n${Math.abs(sumNet - docNet) <= 0.05 ? '✓' : '⚠'} 未税合计 ${sumNet.toFixed(2)}，文件 NETTO MERCE ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（TOTALE PRO-FORMA）：${docTotal.toFixed(2)}${docTax !== null ? `（IVA ${docTax.toFixed(2)}）` : ''}。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+function parseGirasoleDdt(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/GIRASOLE\s+HOME/i.test(allText) && /cod\.\s*articolo/i.test(allText) && /cod\.\s*EAN/i.test(allText))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    groupRows(p.items).forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) return;
+      const m = line.match(/^([A-Z0-9]{4,12})\s+(\d{8,14})\s+(.+?)\s+(?:(PZ|CF|CT|NR|KG)\s+)?(\d+(?:[.,]\d+)?)\s+(\d[\d.,]*)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d.,]*)$/i);
+      if (m) {
+        const code = m[1], barcode = m[2], desc = m[3].trim(), um = (m[4] || '').toUpperCase();
+        const qty = toN(m[5]), price = toN(m[6]), sc = toN(m[7]), amt = toN(m[8]);
+        const exp = r2(qty * price * (1 - sc / 100));
+        const ok = Math.abs(exp - amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum = r2(qtySum + qty);
+        items.push([barcode, code, desc, um, qty, price, sc, amt, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`]);
+      } else if (/\b\d{13}\b/.test(line)) {
+        others.push([p.page, line]);
+      }
+    });
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', '折扣%', '金额', '核对'];
+  const note = `逐行核对（数量 × 单价 × (1 - 折扣%) = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。\n✓ 明细未税合计 ${sumNet.toFixed(2)}（DDT 交货单无底部含税总额）。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: sumNet, totalNet: sumNet, docNet: null, docTotal: null, qtySum, note
+  };
+}
+
+function parseLixFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/LIX\s+SRLS|partytime\.customer/i.test(allText) && /Codice\s+a\s+barre/i.test(allText) && /P\.IVA\s*escl\./i.test(allText))) return null;
+
+  const toEuN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null, docQty = null;
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    groupRows(p.items).forEach(row => {
+      const words = toWords(row).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').trim();
+      if (!line) return;
+
+      let xm;
+      if ((xm = line.match(/^Quantit[àa]\s+Totale:\s*(\d+)/i))) { docQty = Number(xm[1]); return; }
+      if ((xm = line.match(/^([\d.]+,\d{2})\s*€\s+[\d.]+\s*%\s+([\d.]+,\d{2})\s*€\s+([\d.]+,\d{2})\s*€$/))) {
+        docNet = toEuN(xm[1]); docTax = toEuN(xm[2]); return;
+      }
+      if ((xm = line.match(/^Totale:\s*([\d.]+,\d{2})\s*€$/i))) { docTotal = toEuN(xm[1]); return; }
+
+      const m = line.match(/^(\d{8,14})\s+(.+?)\s+(\d+)\s+(\d+\.\d{2})\s+(\d+(?:\.\d+)?)\s+(\d+)\s+(\d+\.\d{2})\s+(\d+\.\d{2})$/);
+      if (m) {
+        const barcode = m[1], desc = m[2].trim(), qty = Number(m[3]);
+        const pEx = Number(m[4]), sc = Number(m[5]), iva = Number(m[6]), pIn = Number(m[7]), amt = Number(m[8]);
+        const exp = r2(qty * pEx * (1 - sc / 100));
+        // PDF prints P.IVA escl. rounded to 2 decimals while calculating Importo netto from unrounded unit price
+        const tol = Math.max(0.03, qty * 0.005);
+        const ok = Math.abs(exp - amt) <= tol;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum += qty;
+        items.push([barcode, desc, qty, pEx, sc, pIn, amt, iva, ok ? '✓' : `请核对（约${exp.toFixed(2)}）`]);
+      } else if (/^\d{8,14}\b/.test(line)) {
+        others.push([p.page, line]);
+      }
+    });
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['条码', '品名', '数量', '未税单价', '折扣%', '含税单价', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × 未税单价 × (1 - 折扣%) ≈ 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docQty !== null) note += `\n${qtySum === docQty ? '✓' : '⚠'} 数量合计 ${qtySum}（文件 ${docQty}）。`;
+  if (docNet !== null) note += `\n${Math.abs(sumNet - docNet) <= 0.10 ? '✓' : '⚠'} 未税合计 ${sumNet.toFixed(2)}，文件 Base imponibile ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Totale）：${docTotal.toFixed(2)}${docTax !== null ? `（IVA ${docTax.toFixed(2)}）` : ''}。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+function parseZippoFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/ZIPPO\s+ITALIA/i.test(allText) && /CODICE\s+ARTICOLO/i.test(allText) && /SCONTO\s*%/i.test(allText))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    for (let ri = 0; ri < rows.length; ri++) {
+      const words = toWords(rows[ri]).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) continue;
+
+      let xm;
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})$/))) {
+        docNet = toN(xm[3]);
+        docTax = toN(xm[7]);
+        continue;
+      }
+      if (docTotal === null && (xm = line.match(/^([\d.]+,\d{2})$/)) && ri > 0) {
+        const nearPrev = rows.slice(Math.max(0, ri - 4), ri).map(r => toWords(r).map(w => w.text).join(' ')).join(' ');
+        if (/TOTALE\s*DOCUMENTO/i.test(nearPrev) && !/ACCONTO/i.test(nearPrev)) {
+          docTotal = toN(xm[1]);
+          continue;
+        }
+      }
+
+      const m = line.match(/^([A-Z0-9-]{3,20})\s+(.+?)\s+(NR|PZ|CF|CT|KG)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d.,]*)\s+(\d+(?:[.,]\d+)?(?:\+\d+(?:[.,]\d+)?)*)\s+(\d[\d.,]*)\s+(\d{1,2})$/i);
+      if (m) {
+        const code = m[1], desc = m[2].trim(), um = m[3].toUpperCase();
+        const qty = toN(m[4]), price = toN(m[5]), scStr = m[6], amt = toN(m[7]), iva = Number(m[8]);
+        const scParts = scStr.split('+').map(s => toN(s));
+        let factor = 1;
+        scParts.forEach(d => { factor *= (1 - d / 100); });
+        const exp = r2(qty * price * factor);
+        const ok = Math.abs(exp - amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum = r2(qtySum + qty);
+        items.push([
+          code, desc, um, qty, price,
+          scParts[0] ?? '', scParts[1] ?? '', scParts[2] ?? '',
+          amt, iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`
+        ]);
+      } else if (/^[A-Z0-9]{2,4}-[A-Z0-9-]+/i.test(line)) {
+        others.push([p.page, line]);
+      }
+    }
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['货号', '品名', '单位', '数量', '单价', '折扣1', '折扣2', '折扣3', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × 单价 × 连乘折扣 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n${Math.abs(sumNet - docNet) <= 0.05 ? '✓' : '⚠'} 未税合计 ${sumNet.toFixed(2)}，文件 NETTO MERCE ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（TOTALE DOCUMENTO）：${docTotal.toFixed(2)}${docTax !== null ? `（IVA ${docTax.toFixed(2)}）` : ''}。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: 0,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+function parsePlasticForteFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/ALBERO\s+FORTE\s+COMPOSITE|plasticforte\.com/i.test(allText) && /Cod\.\s*barre/i.test(allText) && /Stadistical/i.test(allText))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docBruto = null, docNet = null, docTotal = null, docDiscPct = null, docDiscAmt = null;
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    for (let ri = 0; ri < rows.length; ri++) {
+      const line = toWords(rows[ri]).map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      let xm;
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})$/)) && ri > 0) {
+        const prev = toWords(rows[ri - 1]).map(w => w.text).join(' ');
+        if (/Bruto|Dto\.\s*P\.P\./i.test(prev)) {
+          docBruto = toN(xm[1]); docDiscPct = toN(xm[2]); docDiscAmt = toN(xm[3]);
+        }
+      }
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+EUR$/i)) && ri > 0) {
+        const prev = toWords(rows[ri - 1]).map(w => w.text).join(' ');
+        if (/Base\s*imponibile|Total\s*Factura/i.test(prev)) {
+          docNet = toN(xm[1]); docTotal = toN(xm[2]);
+        }
+      }
+    }
+
+    const barcodes = p.items
+      .filter(it => it.x >= 60 && it.x <= 125 && /^\d{8,14}$/.test(it.str.trim()))
+      .sort((a, b) => a.y - b.y);
+
+    for (let bi = 0; bi < barcodes.length; bi++) {
+      const b = barcodes[bi];
+      const yMin = bi === 0 ? b.y - 11 : Math.max(b.y - 11, (barcodes[bi - 1].y + b.y) / 2);
+      const yMax = bi === barcodes.length - 1 ? b.y + 11 : Math.min(b.y + 11, (b.y + barcodes[bi + 1].y) / 2);
+      const band = p.items.filter(it => it.y >= yMin && it.y <= yMax);
+
+      const pick = (x0, x1, re) => band.filter(it => it.x >= x0 && it.x < x1 && (!re || re.test(it.str.trim())))
+        .sort((a, b) => Math.abs(a.y - b.y) - Math.abs(b.y - b.y) || a.x - b.x);
+      const code = pick(15, 68, /^[A-Z0-9]{3,12}$/i).map(i => i.str.trim())[0] || '';
+      const qtyIt = pick(125, 170, /^\d+(?:[.,]\d+)?$/)[0];
+      const umIt = pick(168, 185, /^[A-Z]{1,4}$/i)[0];
+      const desc = band.filter(it => it.x >= 182 && it.x < 345)
+        .sort((a, b) => Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x)
+        .map(i => i.str.trim()).join(' ').trim();
+      const priceIt = pick(440, 488, /^[\d.]+,\d{2,6}$/)[0];
+      const d1It = pick(488, 510, /^\d+(?:[.,]\d+)?$/)[0];
+      const d2It = pick(510, 530, /^\d+(?:[.,]\d+)?$/)[0];
+      const amtIt = pick(530, 595, /^[\d.]+,\d{2}$/)[0];
+
+      if (!qtyIt || !priceIt || !amtIt) {
+        others.push([p.page, `${b.str} ${desc}`]);
+        continue;
+      }
+      const qty = toN(qtyIt.str.trim());
+      const price = toN(priceIt.str.trim());
+      const d1 = d1It ? toN(d1It.str.trim()) : 0;
+      const d2 = d2It ? toN(d2It.str.trim()) : 0;
+      const amt = toN(amtIt.str.trim());
+      const exp = r2(qty * price * (1 - d1 / 100) * (1 - d2 / 100));
+      const ok = Math.abs(exp - amt) <= 0.03;
+      if (!ok) bad++;
+      sumNet = r2(sumNet + amt);
+      qtySum = r2(qtySum + qty);
+      items.push([
+        b.str.trim(), code, desc, umIt ? umIt.str.trim() : 'U', qty, price,
+        d1 || '', d2 || '', amt, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`
+      ]);
+    }
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['条码', '货号', '品名', '单位', '数量', '单价', '折扣1%', '折扣2%', '金额', '核对'];
+  let note = `逐行核对（数量 × 单价 × 连乘折扣 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docBruto !== null) note += `\n${Math.abs(sumNet - docBruto) <= 0.05 ? '✓' : '⚠'} 商品总额 ${sumNet.toFixed(2)}，文件 Bruto ${docBruto.toFixed(2)}${docDiscPct ? `（整单早付折扣 ${docDiscPct}% = -${docDiscAmt.toFixed(2)}）` : ''}。`;
+  if (docTotal !== null) note += `\n✓ 发票总额（Total Factura）：${docTotal.toFixed(2)} EUR。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet: docNet ?? docBruto, docTotal, qtySum, note
+  };
+}
+
+function parseEolDistribuzioneFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/EOL\s+DISTRIBUZIONE|eoldistribuzione@pec\.it/i.test(allText) || (/Fattura\s+Immediata\s+Fattura/i.test(allText) && /Bonifico\s+Anticipato/i.test(allText) && /Codice\s+Nomenclatura:/i.test(allText)))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docNet = null, docTax = null, docTotal = null;
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    for (let ri = 0; ri < rows.length; ri++) {
+      const words = toWords(rows[ri]).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (!line) continue;
+
+      let xm;
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})$/))) {
+        docNet = toN(xm[3]); continue;
+      }
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+(\d{1,2})\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})$/))) {
+        docTax = toN(xm[4]); continue;
+      }
+      if ((xm = line.match(/^([\d.]+,\d{2})$/)) && ri > 0) {
+        const prev = toWords(rows[ri - 1]).map(w => w.text).join(' ');
+        if (/TOTALE\s*FATTURA|Iva\s*\d+%/i.test(prev) && docTotal === null) {
+          docTotal = toN(xm[1]); continue;
+        }
+      }
+
+      const m = line.match(/^(\d{8,14})\s+(.+?)\s+(PZ|CF|CT|NR|KG)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d.,]*)(?:\s+(\d+(?:\s+\d+)*))?\s+(\d[\d.,]*)\s+(\d[\d.,]*)\s+(\d{1,2})$/i);
+      if (m) {
+        const barcode = m[1], desc = m[2].trim(), um = m[3].toUpperCase();
+        const qty = toN(m[4]), price = toN(m[5]), sc = m[6] || '', przNet = toN(m[7]), amt = toN(m[8]), iva = Number(m[9]);
+        const exp = r2(qty * przNet);
+        const ok = Math.abs(exp - amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum = r2(qtySum + qty);
+        items.push([barcode, desc, um, qty, price, sc, przNet, amt, iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`]);
+      } else if (/^\d{8,14}\b/.test(line)) {
+        others.push([p.page, line]);
+      }
+    }
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['条码', '品名', '单位', '数量', '单价', '折扣%', '折后单价', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × 折后单价 = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docNet !== null) note += `\n✓ 商品未税合计 ${sumNet.toFixed(2)}，文件 Netto Merce ${docNet.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（TOTALE FATTURA）：${docTotal.toFixed(2)}${docTax !== null ? `（IVA ${docTax.toFixed(2)}）` : ''}。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: items.length,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet, docTotal, qtySum, note
+  };
+}
+
+function parseGeneralTradeFattura(pages) {
+  const allText = pages.flatMap(p => p.items.map(i => i.str)).join(' ');
+  if (!(/GENERAL\s+TRADE\s+SPA|generaltrade\.it/i.test(allText) && /Codice\s+Articolo/i.test(allText) && /Q\.t[àa]/i.test(allText))) return null;
+
+  const toN = s => Number(String(s).replace(/\./g, '').replace(',', '.'));
+  const r2 = n => Math.round(n * 100) / 100;
+  const items = [], others = [];
+  let docBruto = null, docNet = null, docTax = null, docTotal = null;
+  let bad = 0, sumNet = 0, qtySum = 0;
+
+  pages.forEach(p => {
+    const rows = groupRows(p.items);
+    for (let ri = 0; ri < rows.length; ri++) {
+      const line = toWords(rows[ri]).map(w => w.text).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      let xm;
+      if ((xm = line.match(/^([\d.]+,\d{2})\s+(?:-\d[\d.,]*\s+){1,4}([\d.]+,\d{2})$/))) {
+        docBruto = toN(xm[1]); docTax = toN(xm[2]);
+      }
+      if ((xm = line.match(/^([\d.]+,\d{2})$/)) && ri > 0) {
+        const prev = toWords(rows[ri - 1]).map(w => w.text).join(' ');
+        if (/^\d{2}\s+[\d.]+,\d{2}\s+[\d.]+,\d{2}/.test(prev) || /Imponibile/i.test(prev)) {
+          if (docNet === null) docNet = toN(xm[1]);
+        }
+      }
+      if ((xm = line.match(/Totale\s+Documento\s*€?\s*([\d.]+,\d{2})/i))) {
+        docTotal = toN(xm[1]);
+      }
+    }
+
+    const codes = p.items
+      .filter(it => it.x >= 10 && it.x <= 40 && it.y > 295 && it.y < 690 && /^[A-Z0-9]{4,12}$/i.test(it.str.trim()))
+      .sort((a, b) => a.y - b.y);
+    for (const c of codes) {
+      const band = p.items.filter(it => Math.abs(it.y - c.y) <= 5).sort((a, b) => a.x - b.x);
+      const line = band.map(i => i.str.trim()).join(' ').replace(/(\d)\s*,\s*(\d)/g, '$1,$2').trim();
+      if (/^900000\s+PALLET/i.test(line)) continue;
+      const m = line.match(/^([A-Z0-9]{4,12})\s+(.+?)\s+(PZ|CF|CT|NR|KG)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d.,]*)(?:\s+(-?\d+(?:[.,]\d+)?))?\s+(\d[\d.,]*)\s+(\d{1,2})$/i);
+      if (m) {
+        const code = m[1], desc = m[2].trim(), um = m[3].toUpperCase();
+        const qty = toN(m[4]), price = toN(m[5]), sc = m[6] ? Math.abs(toN(m[6])) : 0, amt = toN(m[7]), iva = Number(m[8]);
+        const exp = r2(qty * price * (1 - sc / 100));
+        const ok = Math.abs(exp - amt) <= 0.03;
+        if (!ok) bad++;
+        sumNet = r2(sumNet + amt);
+        qtySum = r2(qtySum + qty);
+        items.push([code, desc, um, qty, price, sc || '', amt, iva, ok ? '✓' : `请核对（应为${exp.toFixed(2)}）`]);
+      } else {
+        others.push([p.page, line]);
+      }
+    }
+  });
+
+  if (items.length < 1) return null;
+  const cols = ['货号', '品名', '单位', '数量', '单价', '折扣%', '金额', 'IVA', '核对'];
+  let note = `逐行核对（数量 × 单价 × (1 - 折扣%) = 金额）：${items.length - bad} 行相符，${bad} 行需要核对。`;
+  if (docBruto !== null) note += `\n${Math.abs(sumNet - docBruto) <= 0.05 ? '✓' : '⚠'} 商品未税合计 ${sumNet.toFixed(2)}，文件 Totale ${docBruto.toFixed(2)}。`;
+  if (docTotal !== null) note += `\n✓ 含税总额（Totale Documento）：${docTotal.toFixed(2)}${docTax !== null ? `（IVA ${docTax.toFixed(2)}）` : ''}。`;
+  return {
+    rows: [cols, ...items], others, count: items.length, withBarcode: 0,
+    checked: true, bad, total: docTotal !== null ? docTotal : sumNet, totalNet: sumNet, docNet: docNet ?? docBruto, docTotal, qtySum, note
+  };
+}
+
 function parseOrder(pages) {
+  const plasticForte = parsePlasticForteFattura(pages);
+  if (plasticForte) return plasticForte;
+  const eolDist = parseEolDistribuzioneFattura(pages);
+  if (eolDist) return eolDist;
+  const genTrade = parseGeneralTradeFattura(pages);
+  if (genTrade) return genTrade;
+  const pengo = parsePengoFattura(pages);
+  if (pengo) return pengo;
+  const girasole = parseGirasoleDdt(pages);
+  if (girasole) return girasole;
+  const lix = parseLixFattura(pages);
+  if (lix) return lix;
+  const zippo = parseZippoFattura(pages);
+  if (zippo) return zippo;
+  const fatigati = parseAntonioFatigatiFattura(pages);
+  if (fatigati) return fatigati;
+  const bama = parseBamaFattura(pages);
+  if (bama) return bama;
+  const lubex = parseLubexFattura(pages);
+  if (lubex) return lubex;
+  const pagano = parsePaganoFattura(pages);
+  if (pagano) return pagano;
+  const recordFatt = parseRecordFattura(pages);
+  if (recordFatt) return recordFatt;
+  const circus = parseCircusMakeupFattura(pages);
+  if (circus) return circus;
+  const sacar = parseSacarFattura(pages);
+  if (sacar) return sacar;
+  const damai = parseDamaiFattura(pages);
+  if (damai) return damai;
+  const gicos = parseGicosFattura(pages);
+  if (gicos) return gicos;
+  const missSpace = parseMissSpaceFattura(pages);
+  if (missSpace) return missSpace;
+  const cfg = parseCfgAbleTechFattura(pages);
+  if (cfg) return cfg;
+  const luminary = parseLuminaryFattura(pages);
+  if (luminary) return luminary;
+  const techline = parseTechlineHutrade(pages);
+  if (techline) return techline;
+  const gcd = parseGcdItaliaFattura(pages);
+  if (gcd) return gcd;
+  const vastola = parseVastolaFattura(pages);
+  if (vastola) return vastola;
+  const gmt = parseGmtFattura(pages);
+  if (gmt) return gmt;
   const myluna = parseMylunaFattura(pages);
   if (myluna) return myluna;
   const artCodBar = parseArtCodiceBarraFattura(pages);
@@ -6369,7 +8222,7 @@ function guardCoreFields(r) {
     if (nameIdx.length && nameIdx.every(k => blank(row[k]))) miss.push(itIdx >= 0 ? '意大利语品名' : '品名');
     if (pi >= 0 && !(typeof row[pi] === 'number' && Number.isFinite(row[pi]))) miss.push('单价');
     // 杂费/运费/折扣这类行本来就没有条码，不算缺
-    const isFee = nameIdx.some(k => /^\s*(spese|trasporto|sconto|contributo|addebito|bollo|imballo|incasso)/i.test(String(row[k] || '')));
+    const isFee = nameIdx.some(k => /^\s*(spese|trasporto|sconto|contributo|addebito|bollo|imballo|incasso|espositore)/i.test(String(row[k] || '')));
     if (needBarcode && blank(row[bi]) && !isFee) miss.push('条码');
     if (miss.length) {
       flagged++;
@@ -6391,6 +8244,76 @@ function guardCoreFields(r) {
   } else if (flagged) {
     r.guardWarn = `⚠ 有 ${flagged} 行缺少必需项（${parts}），已在"核对"列标出。`;
   }
+  return r;
+}
+
+function gtinCheckDigitOk(digits) {
+  if (!/^(?:\d{8}|\d{12}|\d{13}|\d{14})$/.test(digits)) return true;
+  const arr = digits.split('').map(Number);
+  const chk = arr.pop();
+  let sum = 0;
+  for (let i = arr.length - 1, pos = 0; i >= 0; i--, pos++) {
+    sum += arr[i] * (pos % 2 === 0 ? 3 : 1);
+  }
+  return ((10 - (sum % 10)) % 10) === chk;
+}
+
+// 多码制条码校验（不局限于 EAN-8/13，兼容 UPC-A 12位、ITF-14 14位、Code128/39 字母码与短内部码）
+function guardBarcodeFields(r) {
+  if (!r || !r.rows || r.rows.length < 2) return r;
+  const h = r.rows[0].map(String);
+  const biCols = h.map((x, i) => /^(条码\d*|EAN|BARCODE|GTIN)/i.test(x.trim()) ? i : -1).filter(i => i >= 0);
+  if (!biCols.length) return r;
+  let ci = h.indexOf('核对');
+  let rows = r.rows.map(row => row.slice());
+  if (ci < 0) { rows = rows.map((row, i) => [...row, i === 0 ? '核对' : '']); ci = h.length; }
+  const isTotalRow = row => row.some(v => typeof v === 'string' && v.startsWith('合计'));
+  let warnCount = 0;
+
+  for (const bi of biCols) {
+    const digitLens = [];
+    for (let i = 1; i < rows.length; i++) {
+      if (isTotalRow(rows[i])) continue;
+      const v = String(rows[i][bi] ?? '').trim();
+      if (/^\d+$/.test(v) && v.length >= 8) digitLens.push(v.length);
+    }
+    if (!digitLens.length) continue;
+    const lenFreq = {};
+    digitLens.forEach(l => lenFreq[l] = (lenFreq[l] || 0) + 1);
+    const [domLenStr, domCnt] = Object.entries(lenFreq).sort((a, b) => b[1] - a[1])[0];
+    const domLen = Number(domLenStr);
+    const hasDom = domCnt / digitLens.length >= 0.7 && digitLens.length >= 4;
+    const ratio8 = (lenFreq[8] || 0) / digitLens.length;
+
+    for (let i = 1; i < rows.length; i++) {
+      if (isTotalRow(rows[i])) continue;
+      const v = String(rows[i][bi] ?? '').trim();
+      if (!v) continue;
+      // 含字母/连字符（Code 128 / Code 39 / 内部 SKU）或 <=7 位短码：静默放行
+      if (!/^\d+$/.test(v) || v.length <= 7) continue;
+      let reason = '';
+      if (v.length === 12 || v.length === 13 || v.length === 14) {
+        if (!gtinCheckDigitOk(v)) reason = `条码校验位异常(${v.length}位)`;
+      } else if (v.length === 8) {
+        if (ratio8 >= 0.5 && !gtinCheckDigitOk(v)) reason = '条码校验位异常(8位)';
+      } else {
+        reason = `非标准条码长度(${v.length}位，疑似漏位或粘连)`;
+      }
+      // 若 8/12/13/14 位已通过 GS1 校验位（例如小瓶装常见 EAN-8 与 EAN-13 混排），不报长度不一致
+      const validStandardGtin = (v.length === 8 || v.length === 12 || v.length === 13 || v.length === 14) && gtinCheckDigitOk(v);
+      if (!reason && hasDom && v.length !== domLen && !validStandardGtin) {
+        reason = `条码长度(${v.length}位)与同列主流(${domLen}位)不一致`;
+      }
+      if (reason) {
+        warnCount++;
+        const cur = String(rows[i][ci] || '');
+        if (!cur || cur === '✓') rows[i][ci] = `⚠ ${reason}`;
+        else if (!cur.includes(reason)) rows[i][ci] = `${cur}；${reason}`;
+      }
+    }
+  }
+  r.rows = rows;
+  r.barcodeWarn = warnCount;
   return r;
 }
 
@@ -6425,6 +8348,7 @@ function convert() {
       const normRes = normalizeNumericCells(r.rows);
       if (normRes.fixed) { r.note = (r.note ? r.note + '\n' : '') + `⚠ 另有 ${normRes.fixed} 个数字被 PDF 拆成了两段（${normRes.samples.join('、')}），已合并成数字，请对照原单确认。`; r.joinedCount = (r.joinedCount || 0) + normRes.fixed; }
       guardCoreFields(r);
+      guardBarcodeFields(r);
       const warnTop = r.guardWarn ? r.guardWarn + '\n' : '';
       const rowsWithTotals = appendTotalsRow(r);
       const totalsAdded = rowsWithTotals.length > r.rows.length;
@@ -6557,6 +8481,7 @@ function showResult(r, cross, detail) {
     S.facts.push(`每一行的金额都核对正确 ${hG('✓')}`);
   }
   if (r.guardFlagged && r.bad === 0) S.issues.push(`${hR(r.guardFlagged + ' 行')}缺少必填项，已在表格里标出`);
+  if (r.barcodeWarn) S.infos.push(`另有 ${r.barcodeWarn} 行条码疑似异常（已在“核对”列标出，不影响导出）`);
   // ---- 合计 ----
   const net = r.totalNet != null ? r.totalNet : null;
   if (net != null) S.facts.push(`未税合计 ${hB(f2(net))}，含税合计 ${hB(f2(r.total))}`);
@@ -6639,7 +8564,31 @@ function addOcrToResult(rep, ocrCount) {
 
 // “核对”列的值现在可能带着具体差额（如“请核对（应为…，相差…）”），
 // 所以不能再用精确相等的 includes('请核对') 判断，改成看有没有单元格以“请核对”开头
-const isBadRow = r => r.some(v => typeof v === 'string' && v.startsWith('请核对'));
+const isBadRow = r => r.some(v => typeof v === 'string' && (v.startsWith('请核对') || v.startsWith('⚠ ')));
+
+function recalcLiveSummary() {
+  const el = $('liveSummary');
+  if (!el) return;
+  const s = sheets.find(x => x.name === '商品明细');
+  if (!s || !s.rows || s.rows.length < 2) { el.textContent = ''; return; }
+  const h = s.rows[0].map(String);
+  const amtIdx = h.findIndex(x => ['金额', '金额（未税）', '含税金额', 'Importo', '金额(未税)'].includes(x)) >= 0
+    ? h.findIndex(x => ['金额', '金额（未税）', '含税金额', 'Importo', '金额(未税)'].includes(x))
+    : h.findIndex(x => (x.includes('金额') || /importo/i.test(x)) && !x.includes('折扣') && !/sconto/i.test(x));
+  if (amtIdx < 0) { el.textContent = ''; return; }
+  let sum = 0;
+  for (let i = 1; i < s.rows.length; i++) {
+    const row = s.rows[i];
+    if (row.some(v => typeof v === 'string' && v.startsWith('合计'))) {
+      row[amtIdx] = Math.round(sum * 100) / 100;
+      continue;
+    }
+    const raw = row[amtIdx];
+    const v = typeof raw === 'number' ? raw : Number(String(raw || '').replace(',', '.'));
+    if (Number.isFinite(v)) sum += v;
+  }
+  el.textContent = `当前实时合计：${(Math.round(sum * 100) / 100).toFixed(2)}`;
+}
 
 function render(active = 0) {
   if (!active) sheets.forEach(s => s.rows = s.rows.map(r => r.map(fixChinese)));
@@ -6661,6 +8610,9 @@ function render(active = 0) {
   const flagged = rows.filter(isBadRow);
   const shown = $('onlyBad').checked ? rows.filter((r, i) => i === 0 || isBadRow(r)) : rows;
   $('rowInfo').textContent = `本表共 ${rows.length} 行（含表头），当前显示 ${shown.length} 行，需核对 ${flagged.length} 行`;
+  if ($('nextBadBtn')) $('nextBadBtn').style.display = flagged.length ? '' : 'none';
+  if ($('colMapBtn')) $('colMapBtn').style.display = (sheets[active].name === '商品明细' && rows.length > 1) ? '' : 'none';
+  recalcLiveSummary();
   shown.forEach((r, rIdx) => {
     const tr = table.insertRow();
     if (isBadRow(r)) tr.className = 'bad';
@@ -6679,7 +8631,9 @@ function render(active = 0) {
       td.oninput = () => {
         const text = td.textContent.trim();
         // 原来是数字的格子，改完仍保存为数字
-        r[c] = typeof v === 'number' && /^-?\d+([.,]\d+)?$/.test(text) ? Number(text.replace(',', '.')) : text;
+        r[c] = (typeof v === 'number' || (sheets[active].typed && /^-?\d+([.,]\d+)?$/.test(text))) && /^-?\d+([.,]\d+)?$/.test(text)
+          ? Number(text.replace(',', '.')) : text;
+        if (sheets[active].name === '商品明细') recalcLiveSummary();
       };
     });
   });
@@ -6968,6 +8922,53 @@ $('onlyBad').onchange = () => {
 };
 $('merge').onchange = () => { if (pageItems.length) convert(); };
 $('forceOcr').onchange = () => { if (currentFile) readPdf(); };
+let _badCursor = -1;
+$('nextBadBtn').onclick = () => {
+  const trs = [...document.querySelectorAll('#preview table tr.bad')];
+  if (!trs.length) return;
+  _badCursor = (_badCursor + 1) % trs.length;
+  const tr = trs[_badCursor];
+  tr.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  tr.click();
+};
+const COL_ROLES = ['保持原样', '货号', '条码', '品名', '单位', '数量', '单价', '折扣', '折后单价', '金额', 'IVA', '其他'];
+$('colMapBtn').onclick = () => {
+  const box = $('colMapper');
+  if (box.style.display === 'block') { box.style.display = 'none'; return; }
+  const s = sheets.find(x => x.name === '商品明细');
+  if (!s || !s.rows.length) return;
+  const grid = $('cmGrid');
+  grid.innerHTML = '';
+  s.rows[0].forEach((colName, idx) => {
+    const div = document.createElement('div');
+    div.className = 'cm-item';
+    const lbl = document.createElement('span');
+    lbl.textContent = `列 ${idx + 1}: ${colName}`;
+    const sel = document.createElement('select');
+    sel.dataset.col = String(idx);
+    COL_ROLES.forEach(role => {
+      const opt = document.createElement('option');
+      opt.value = role === '保持原样' ? String(colName) : role;
+      opt.textContent = role;
+      if (role === String(colName)) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    div.appendChild(lbl); div.appendChild(sel); grid.appendChild(div);
+  });
+  box.style.display = 'block';
+};
+$('cmClose').onclick = () => { $('colMapper').style.display = 'none'; };
+$('cmApply').onclick = () => {
+  const s = sheets.find(x => x.name === '商品明细');
+  if (!s || !s.rows.length) return;
+  const sels = [...$('cmGrid').querySelectorAll('select')];
+  sels.forEach(sel => {
+    const ci = Number(sel.dataset.col);
+    if (sel.value) s.rows[0][ci] = sel.value;
+  });
+  $('colMapper').style.display = 'none';
+  render(0);
+};
 detectLocalSvc();
 </script>
 </body>

@@ -1,0 +1,75 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+
+const html = fs.readFileSync(new URL('./pdf_excel_1.html', import.meta.url), 'utf8');
+const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!scriptMatch) throw new Error('No <script> block found in pdf_excel_1.html');
+
+// Extract core logic up to guardBarcodeFields + guardCoreFields (without DOM bindings)
+const scriptBody = scriptMatch[1];
+const coreEnd = scriptBody.indexOf('/* ===== 核心逻辑结束 ===== */');
+if (coreEnd < 0) throw new Error('Missing core logic marker');
+
+const guardCoreStart = scriptBody.indexOf('function guardCoreFields(r)');
+const guardCoreEnd = scriptBody.indexOf('function convert()');
+const coreSlice = scriptBody.slice(0, coreEnd) + '\n' + scriptBody.slice(guardCoreStart, guardCoreEnd);
+
+const ctx = {
+  console,
+  location: { protocol: 'http:', hostname: '127.0.0.1' },
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  Set,
+  Map,
+  RegExp,
+  JSON,
+  isFinite,
+  parseFloat,
+  parseInt,
+};
+vm.createContext(ctx);
+vm.runInContext(coreSlice, ctx);
+
+// 1. Test LUBEX 10775.pdf (if /tmp/test_10775.json exists)
+if (fs.existsSync('/tmp/test_10775.json')) {
+  const pages = JSON.parse(fs.readFileSync('/tmp/test_10775.json', 'utf8'));
+  const res = ctx.parseOrder(pages);
+  assert.ok(res, 'parseOrder(10775.pdf) should return a result');
+  ctx.guardCoreFields(res);
+  ctx.guardBarcodeFields(res);
+  assert.equal(res.count, 66, `expected 66 items (65 priced + 1 OMAGGIO), got ${res.count}`);
+  assert.equal(res.bad, 0, `expected 0 bad rows, got ${res.bad}`);
+  assert.equal(res.totalNet, 1994.11, `expected totalNet 1994.11, got ${res.totalNet}`);
+  assert.equal(res.docNet, 1994.11, `expected docNet 1994.11, got ${res.docNet}`);
+  assert.equal(res.docTotal, 2432.81, `expected docTotal 2432.81, got ${res.docTotal}`);
+  console.log('✓ 10775.pdf (LUBEX) regression passed: 66 items, 0 bad rows, net 1994.11, total 2432.81');
+}
+
+// 2. Test multi-barcode guardBarcodeFields()
+{
+  const r = {
+    rows: [
+      ['条码', '品名', '核对'],
+      ['8001234567897', 'EAN-13 valid', '✓'],
+      ['8001234567890', 'EAN-13 bad check', '✓'],
+      ['036000291452', 'UPC-A 12-digit valid', '✓'],
+      ['10012345678902', 'ITF-14 14-digit valid', '✓'],
+      ['ABC-12345', 'Code 128/39 alphanumeric (should pass)', '✓'],
+      ['44281', 'Short internal SKU (should pass)', '✓'],
+      ['80012345678', '11-digit truncated (should warn)', '✓'],
+    ]
+  };
+  ctx.guardBarcodeFields(r);
+  assert.equal(r.rows[1][2], '✓');
+  assert.match(r.rows[2][2], /校验位异常/);
+  assert.equal(r.rows[3][2], '✓');
+  assert.equal(r.rows[4][2], '✓');
+  assert.equal(r.rows[5][2], '✓');
+  assert.equal(r.rows[6][2], '✓');
+  assert.match(r.rows[7][2], /非标准条码长度/);
+  console.log('✓ guardBarcodeFields multi-format test passed (EAN-13, UPC-A, ITF-14, Code128, short SKU, truncated)');
+}
