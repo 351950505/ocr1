@@ -5210,6 +5210,12 @@ function parseSct2IvatoInvoice(pages) {
       if ((xm = line.match(/^(\d[\d.,]*)\s+(\d{1,2}(?:[.,]\d+)?)\s+(\d[\d.,]*)\s+.*?\s+(\d[\d.,]*)$/))) {
         docNet = plainNum(xm[1]); docTax = plainNum(xm[3]); docTotal = plainNum(xm[4]); return;
       }
+      if ((xm = line.match(/^(\d[\d.,]*)\s+(\d{1,2}(?:[.,]\d+)?)\s+(\d[\d.,]*)$/))) {
+        docNet = plainNum(xm[1]); docTax = plainNum(xm[3]); return;
+      }
+      if ((xm = line.match(/^(?:Bonifico|Contanti|Rimessa|Assegno|Ri\.?Ba\.?|Carta|Pagamento).*?\s(\d[\d.,]*)$/i))) {
+        docTotal = plainNum(xm[1]); return;
+      }
       const barIdx = ws.findIndex(w => /^\d{8,14}[A-Za-z]?$/.test(w.text) || /^\d{8,14}[A-Za-z][A-Z]/.test(w.text));
       if (barIdx < 1) {
         if (!/Codice\s*Barra|Descrizione|Pagin[ae]|FATTURA|TOT\s*IMP|Pagamento/i.test(line)) others.push([p.page, line]);
@@ -8158,7 +8164,7 @@ function appendTotalsRow(r) {
   // 否则像有多级折扣的版式会把折扣金额误当成总金额列
   // 有些版式按用户要求直接用了 PDF 原文列名（比如意大利语的 "Importo"），不是中文，
   // 所以这里的匹配要同时认中文和原文两套写法
-  const amtNames = ['金额', '金额（未税）', '含税金额', 'Importo', '金额(未税)'];
+  const amtNames = ['金额', '金额（未税）', '含税金额', 'Importo', '金额(未税)', 'IMP(€)'];
   let amtIdx = -1;
   for (const n of amtNames) { const i = header.indexOf(n); if (i >= 0) { amtIdx = i; break; } }
   if (amtIdx < 0) amtIdx = header.findIndex(h => (h.includes('金额') || /importo/i.test(h)) && !h.includes('折扣') && !/sconto/i.test(h));

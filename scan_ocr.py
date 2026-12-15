@@ -676,9 +676,12 @@ def _tess_refine_numeric_cells(exe, clean_arr, cells, col_xs, words, langs, tmpd
     if not num_cols:
         return words
 
-    # 找出属于数值列且有低置信度/非数字字符/漏词的单元格
+    # 找出属于数值列且有低置信度/非数字字符/漏词的单行单元格（跳过无横线分割的整列大块和含字母标签的单元格）
     bad_cells = []
+    alpha_re = re.compile(r"[A-Za-zÀ-ÿ]")
     for cx0, cy0, cx1, cy1 in cells:
+        if cy1 - cy0 > 130 or cx1 - cx0 < 16:
+            continue
         ccx = (cx0 + cx1) * 0.5
         ci = -1
         for k in range(len(col_xs) - 1):
@@ -688,6 +691,9 @@ def _tess_refine_numeric_cells(exe, clean_arr, cells, col_xs, words, langs, tmpd
         if ci not in num_cols:
             continue
         in_cell = [w for w in words if cx0 - 2 <= (w["x0"] + w["x1"]) * 0.5 <= cx1 + 2 and cy0 - 2 <= (w["y0"] + w["y1"]) * 0.5 <= cy1 + 2]
+        # 单元格内若有高置信度的文字标签（如表头或合计栏 "NETTO MERCE"），不能用纯数字白名单覆盖
+        if any(len(alpha_re.findall(w["text"])) >= 2 and w.get("conf", 0) >= 75 for w in in_cell):
+            continue
         if not in_cell or any(w.get("conf", 0) < 75 or not num_re.match(w["text"]) for w in in_cell):
             bad_cells.append((cx0, cy0, cx1, cy1, in_cell))
     if not bad_cells or len(bad_cells) > 220:
@@ -721,7 +727,7 @@ def _tess_refine_numeric_cells(exe, clean_arr, cells, col_xs, words, langs, tmpd
         r = subprocess.run(cmd, **kw)
         if r.returncode != 0:
             return words
-        new_words = []
+        slot_words = [[] for _ in slots]
         reader = csv.DictReader(io.StringIO(r.stdout), delimiter="\t")
         for row in reader:
             t = (row.get("text") or "").strip()
@@ -736,19 +742,32 @@ def _tess_refine_numeric_cells(exe, clean_arr, cells, col_xs, words, langs, tmpd
             except Exception:
                 continue
             sy = y0 + h0 * 0.5
-            for cx0, cy0, cx1, cy1, sy0, sy1, _ in slots:
+            for si, (cx0, cy0, cx1, cy1, sy0, sy1, _) in enumerate(slots):
                 if sy0 - 4 <= sy <= sy1 + 4:
                     rx0 = max(cx0, cx0 + x0 - margin_x)
                     ry0 = max(cy0, cy0 + y0 - sy0)
-                    new_words.append({
+                    slot_words[si].append({
                         "x0": rx0, "y0": ry0, "x1": min(cx1, rx0 + w0), "y1": min(cy1, ry0 + h0),
                         "text": t, "conf": round(conf, 1)
                     })
                     break
-        if not new_words:
+        replaced_old_ids = set()
+        accepted_new = []
+        for si, (_, _, _, _, _, _, in_cell) in enumerate(slots):
+            cand = slot_words[si]
+            if not cand:
+                # 新扫描没读出任何词时，保留原识别结果，绝不凭空抹掉已有文字
+                continue
+            cand_valid = all(num_re.match(w["text"]) for w in cand)
+            old_valid = bool(in_cell) and all(num_re.match(w["text"]) for w in in_cell)
+            cand_avg = sum(w.get("conf", 0) for w in cand) / len(cand)
+            old_avg = (sum(w.get("conf", 0) for w in in_cell) / len(in_cell)) if in_cell else -1
+            if not in_cell or (cand_valid and (not old_valid or cand_avg >= old_avg)):
+                replaced_old_ids.update(id(w) for w in in_cell)
+                accepted_new.extend(cand)
+        if not accepted_new:
             return words
-        old_bad_set = {id(w) for _, _, _, _, in_c in bad_cells for w in in_c}
-        merged = [w for w in words if id(w) not in old_bad_set] + new_words
+        merged = [w for w in words if id(w) not in replaced_old_ids] + accepted_new
         merged.sort(key=lambda w: (w["y0"], w["x0"]))
         return merged
     except Exception:
