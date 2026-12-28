@@ -58,7 +58,19 @@ ZH_PUNCT = set("，。、；：？！（）【】《》“”‘’…—·％�
 
 
 def log(*a):
-    print(*a, flush=True)
+    text = " ".join(str(x) for x in a)
+    stream = getattr(sys, "stdout", None)
+    if stream is not None:
+        try:
+            print(text, file=stream, flush=True)
+            return
+        except Exception:
+            pass
+    try:
+        with open(os.path.join(HERE, "scan_ocr.log"), "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except Exception:
+        pass
 
 
 # ------------------------------------------------------------------ PP-OCRv5
@@ -837,7 +849,12 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             if only_pages and pno not in only_pages:
                 continue
             page = doc[i]
-            wpt, hpt = page.get_size()
+            raw_wpt, raw_hpt = page.get_size()
+            rotation = int(page.get_rotation()) % 360
+            if rotation in (90, 270):
+                wpt, hpt = raw_hpt, raw_wpt
+            else:
+                wpt, hpt = raw_wpt, raw_hpt
             try:
                 page_text = (page.get_textpage().get_text_range() or "").strip()
             except Exception:
@@ -864,9 +881,9 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             if cached is not None:
                 img_w, img_h, k_val, clean_arr, t_cells, t_box, t_thr, col_xs, row_ys, skew_deg = cached
             else:
-                img = page.render(scale=scale).to_pil().convert("RGB")
+                img = page.render(scale=scale, rotation=rotation).to_pil().convert("RGB")
                 img_w, img_h = img.size[0], img.size[1]
-                k_val = scale * max(wpt, hpt) / 842.0
+                k_val = scale * max(raw_wpt, raw_hpt) / 842.0
                 gray_arr = np.asarray(img.convert("L"))
                 img.close()
                 skew_deg = 0.0
@@ -881,6 +898,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                         while len(_render_cache) > _RENDER_CACHE_MAX:
                             _render_cache.popitem(last=False)
             entry = {"wpt": round(wpt, 2), "hpt": round(hpt, 2), "w": img_w, "h": img_h,
+                     "rotation": rotation,
                      "k": k_val, "pp": None, "tess": None, "tessLang": langs,
                      "ppErr": None, "tessErr": None, "ppSkipped": False}
             pages[str(pno)] = entry
@@ -1247,11 +1265,17 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
     if srv is None:
         log("端口 %d 起的 12 个端口都被占用了，没法启动。" % port)
         return 1
+    pid_file = os.path.join(HERE, "scan_ocr.pid")
+    try:
+        with open(pid_file, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pid_file = None
     url = "http://%s:%d/" % (host, port)
     log("=" * 60)
     log("本机识别程序已启动：" + url)
     log("在浏览器里打开上面的地址（或本文件夹里的 pdf转excel.html），把 PDF 丢进去就行。")
-    log("要停止：关闭这个窗口。")
+    log("要停止：双击本文件夹里的 停止.vbs。")
     log("=" * 60)
     if open_browser:
         try:
@@ -1265,6 +1289,12 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if pid_file:
+            try:
+                os.remove(pid_file)
+            except OSError:
+                pass
     return 0
 
 

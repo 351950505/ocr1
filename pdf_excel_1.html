@@ -14018,7 +14018,77 @@ function parseBoundedPrintedInvoice(pages, scan) {
     note:'先识别完整表头，再按原印列界读取。条码附注单独保留；同格品名续行合并。缺项不补造，折扣无百分号时不自行添加；金额差异保留核对提示。'+(profile.id==='sales-net'?'SCONTO栏按位置拆开保留原文；未标明单位的数值不作推断，未做金额验算。':'')+(summaryWarnings.length?'\n⚠ '+summaryWarnings.join('；'):'')};
 }
 
+// PUNTO TESSILE / SHANGHAI 条码发票。OCR 会把 QNT+Prezzo 和 IVA+IMP 连在同一文本块，
+// 这里按稳定坐标带拆分，并用数量、单价、税率和金额做闭环校验。
+function parsePuntoTessileShanghaiInvoice(pages) {
+  const allText = pages.flatMap(page => page.items || []).map(item => item.str).join(' ');
+  if (!/PUNTO\s+TESSILE/i.test(allText) || !/SHANGHAI\s+S\.?R\.?L\.?/i.test(allText)) return null;
+  const rows = [];
+  let docQty = null, docNet = null, docTax = null, docTotal = null;
+  const toNum = text => Number(String(text).replace(/\./g, '').replace(',', '.'));
+  const round = value => Math.round((value + Number.EPSILON) * 100) / 100;
+  for (const page of pages) {
+    for (const grouped of groupRows(page.items || [])) {
+      const words = toWords(grouped).sort((a, b) => a.x0 - b.x0);
+      const line = words.map(word => word.text).join(' ').trim();
+      const totalMatch = line.match(/^TOT\s+(\d+)$/i);
+      if (totalMatch) { docQty = Number(totalMatch[1]); continue; }
+      const footerMatch = line.match(/^(\d{1,2}\.\d)\s*(\d{2}\.\d{2})\s*(\d{2,3}\.\d{2})\s*(\d{3,4})\s*(\d{2})$/);
+      if (footerMatch) {
+        docNet = toNum(footerMatch[1]); docTax = toNum(footerMatch[3]);
+        docTotal = toNum(footerMatch[4] + '.' + footerMatch[5]);
+        continue;
+      }
+      const serial = words.find(word => word.x0 < 80 && /^\d{1,3}$/.test(word.text));
+      const code = words.find(word => word.x0 >= 140 && word.x0 < 215 && /^GB-CN/i.test(word.text));
+      const barcode = words.find(word => word.x0 >= 190 && word.x0 < 285 && /^\d{13}$/.test(word.text));
+      if (!serial || !code || !barcode) continue;
+      const numericBand = words.filter(word => word.x0 >= 415 && word.x0 < 490 && /^\d+(?:[.,]\d+)?$/.test(word.text));
+      let quantity = null, unitPrice = null;
+      if (numericBand.length >= 2) {
+        quantity = Number(numericBand.at(-2).text);
+        unitPrice = Number(numericBand.at(-1).text.replace(',', '.'));
+      } else if (numericBand.length === 1) {
+        const packed = numericBand[0].text.match(/^(\d)(\d)\.(\d{3})$/);
+        if (packed) { quantity = Number(packed[1]); unitPrice = Number(packed[2] + '.' + packed[3]); }
+      }
+      const footerBand = words.filter(word => word.x0 >= 490).map(word => word.text).join('');
+      const amountMatch = footerBand.match(/^(\d{1,2}\.\d)(\d{2}\.\d{2})$/);
+      if (quantity == null || unitPrice == null || !amountMatch) continue;
+      const vatRate = Number(amountMatch[1]);
+      const amount = Number(amountMatch[2]);
+      const description = words.filter(word => word.x0 >= 275 && word.x0 < 415).map(word => word.text).join(' ');
+      const expected = round(quantity * unitPrice * (1 + vatRate / 100));
+      rows.push({ page: page.page, serial: Number(serial.text), code: code.text, barcode: barcode.text, description, quantity, unitPrice, vatRate, amount, passed: Math.abs(expected - amount) <= 0.02 });
+    }
+  }
+  if (rows.length < 3) return null;
+  rows.sort((a, b) => a.serial - b.serial);
+  const missingSerials = [];
+  for (let serial = rows[0].serial; serial <= rows.at(-1).serial; serial++) if (!rows.some(row => row.serial === serial)) missingSerials.push(serial);
+  const bad = rows.filter(row => !row.passed).length;
+  const net = round(rows.reduce((sum, row) => sum + row.quantity * row.unitPrice, 0));
+  const gross = round(rows.reduce((sum, row) => sum + row.amount, 0));
+  const qty = rows.reduce((sum, row) => sum + row.quantity, 0);
+  if (docQty !== null && Math.abs(qty - docQty) > 0) return null;
+  if (missingSerials.length || bad > rows.length * 0.1) return null;
+  const note = [
+    `逐行验算：${rows.length - bad} 行相符，${bad} 行需要核对。`,
+    `总数量 ${qty}，原单 ${docQty ?? '未读到'}。`,
+    `未税合计 ${net.toFixed(2)}，原单 ${docNet === null ? '未读到' : docNet.toFixed(2)}。`,
+    `含税合计 ${gross.toFixed(2)}，原单 ${docTotal === null ? '未读到' : docTotal.toFixed(2)}。`
+  ].join('\n');
+  const columns = ['条码', '货号', '品名', '数量', '单价', 'IVA', '含税金额', '核对'];
+  return {
+    rows: [columns, ...rows.map(row => [row.barcode, row.code, row.description, row.quantity, row.unitPrice, row.vatRate, row.amount, row.passed ? '✓' : '请核对'])],
+    count: rows.length, withBarcode: rows.length, checked: true, bad, total: gross, totalNet: net, docQty, docNet, docTax, docTotal, qty, note,
+    parseStrategy: 'punto-tessile-shanghai-coordinate-bands'
+  };
+}
+
 function parseOrderByExistingLayouts(pages, columnScan) {
+  const shanghai = parsePuntoTessileShanghaiInvoice(pages);
+  if (shanghai) return shanghai;
   const quarantine190 = parse190FailClosed(pages);
   if (quarantine190) return quarantine190;
   const sequential131 = parseSequential131(pages);
@@ -15023,10 +15093,16 @@ function render(active = 0) {
     }
     r.forEach((v, c) => {
       const td = tr.insertCell();
-      td.textContent = v;
+      const title = rows[0]?.[c] || '';
+      td.textContent = rIdx === 0 ? v : displayCellValue(v, title);
       td.contentEditable = 'true';
       td.oninput = () => {
         const text = td.textContent.trim();
+        if (rIdx > 0 && isDiscountTitle(title)) {
+          r[c] = normalizeDiscountValue(text);
+          if (sheets[active].name === '商品明细') recalcLiveSummary();
+          return;
+        }
         // 原来是数字的格子，改完仍保存为数字
         r[c] = (typeof v === 'number' || (sheets[active].typed && /^-?\d+([.,]\d+)?$/.test(text))) && /^-?\d+([.,]\d+)?$/.test(text)
           ? Number(text.replace(',', '.')) : text;
@@ -15184,6 +15260,20 @@ const TEXT_ONLY_TITLES = new Set([
   '条码', '条码2', '货号', '货号2', '原印货号', '原文（未归列）', '品名', '品名(中)', '品名(意)', '单位', '位置', '日期',
   'SCT(原文)', '货号(Manual)', '内部编码', '折扣/加价(原文)', '条码(提取值)', '原印编码(Codice Ean)', '原印编码(EAN ARTICOLO)', '货号(CODICE)', '折扣(原印)', '折扣(SCT原印)', '原印SCT折扣', 'SCT 2(原文)', 'SCT 3(原文)', '原印值', '行号', '核对', '类别', 'Cat', 'C.Eu', 'C.I', 'Classe', 'KgNem', 'Promo', '标记', '页', '内容', '折扣(原文)', '折扣2(原文)', '原票行标记', '交货日期', '数量(原文)'
 ]);
+function isDiscountTitle(title) {
+  const t = String(title || '').trim();
+  return /(?:SCT|SCONTO)/i.test(t) || /折扣(?!金额)/.test(t);
+}
+function normalizeDiscountValue(value) {
+  if (value === null || value === undefined || value === '') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.abs(value) : value;
+  const text = String(value).trim().replace(/[％%]/g, '').replace(/^[\s]*[-+−]\s*/, '').trim();
+  if (!/^\d+(?:[.,]\d+)?$/.test(text)) return value;
+  return Number(text.replace(',', '.'));
+}
+function displayCellValue(value, title) {
+  return isDiscountTitle(title) ? normalizeDiscountValue(value) : value;
+}
 function cleanNumericCell(v, title) {
   const heading = String(title || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const codeColumn = /EAN|BARCODE|GTIN/.test(heading) || /^(?:COD|CODICE|CODART|CODICEARTICOLO|ARTICOLO|ARTICLE|SKU|ITEMCODE|PRODUCTCODE|CODPROD|CODICEPRODOTTO)$/.test(heading);
@@ -15200,10 +15290,14 @@ function buildWorkbook(list, recognizeNumbers) {
   const fill = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
   list.forEach(s => {
     const ws = wb.addWorksheet(s.name);
-    const titlesForClean = s.typed ? s.rows[0] : [];
-    const data = recognizeNumbers && !s.typed ? s.rows.map(r => r.map(toValue))
-      : s.typed ? s.rows.map((r, ri) => ri === 0 ? r : r.map((v, ci) => cleanNumericCell(v, titlesForClean[ci])))
-      : s.rows;
+    const titlesForClean = s.rows[0] || [];
+    const data = s.rows.map((r, ri) => r.map((v, ci) => {
+      if (ri === 0) return v;
+      if (isDiscountTitle(titlesForClean[ci])) return normalizeDiscountValue(v);
+      if (recognizeNumbers && !s.typed) return toValue(v);
+      if (s.typed) return cleanNumericCell(v, titlesForClean[ci]);
+      return v;
+    }));
     ws.addRows(data.map(r => r.map(v => v === '' ? null : v)));
     const isTable = s.name === '商品明细';
     const titles = isTable ? s.rows[0] : [];
