@@ -12428,11 +12428,20 @@ function parseVecaPrintedColumns(pages) {
   return {rows:[['条码','货号','品名','单位','数量','单价','原印值','折扣(原文)','IVA','C.I','金额(未税)','核对'],...rows],sourceRows,others,excludedRegions,printedTotals:printed,printedSummaryRows,summaryWarnings,count:rows.length,withBarcode:sourceRows.filter(r=>r.barcode).length,bad:sourceRows.filter(r=>r.issues.length).length,checked:true,parseStrategy:'supplier-header',separatePrintedTotals:true,total:docTotal,totalNet,docNet,docTax,docTotal,qtySum,amountTotalTitles:['金额(未税)'],note:'VECA完整八列表头及相对几何优先；Articolo为货号，EAN仅关联相邻原印续行，跨页只接上页末商品的唯一续码。原印值列保留Prezzo四位小数，C.I列保留IVA原文，折扣(原文)保留连续折扣。BigInt按原印字段精确连乘，仅最终按分四舍五入；保留原票分币差异，不反算、不补价、不扩大容差。汇总与商品分开；total为原印含税订单总额，totalNet为明细未税和。'+(summaryWarnings.length?'\n请核对：'+summaryWarnings.join('；'):'')};
 }
 
+function safeSupplierCandidate(parser, pages) {
+  try {
+    return parser(pages);
+  } catch (error) {
+    // 单个供应商候选版式失败时继续尝试后续版式，不能让一张票中断整条解析链。
+    return null;
+  }
+}
+
 function parseOrderRaw(pages, columnScan) {
   const usdProforma = parseUsdProforma(pages);
   if (usdProforma) return usdProforma;
   // 复杂列名先独立确认：箱数、双行表头及原价/折扣/显示折后价不能混列。
-  const complexHeader = parseVecaPrintedColumns(pages) || parseSequential302(pages) || parseSequential030(pages) || parseSequential042(pages) || parseSequential043(pages) || parseCloudAndSctPrintedCandidate(pages) || parseMeloniRLDdtPrintedColumns(pages) || parseEuroMarketingPrintedColumns(pages) || parseSequential074(pages) || parseSequential076(pages) || parseStellaPrintedVatColumns(pages) || parseSequential475(pages) || parseSequential029(pages) || parseSequential033(pages) || parseSequential045(pages) || parseRoyalOfficePrintedColumns(pages) || parseReviewTwoFive(pages) || parseReviewFourteenFifteen(pages) || parseGammaPrintedColumns(pages) || parsePrintedQuantityProductOrder(pages) || parseDoplaPrintedColumns(pages) || parseArcobalenoPrintedColumns(pages) || parseHeaderDiscount344351(pages);
+  const complexHeader = parseVecaPrintedColumns(pages) || parseSequential302(pages) || parseSequential030(pages) || parseSequential042(pages) || parseSequential043(pages) || safeSupplierCandidate(parseCloudAndSctPrintedCandidate, pages) || parseMeloniRLDdtPrintedColumns(pages) || parseEuroMarketingPrintedColumns(pages) || parseSequential074(pages) || parseSequential076(pages) || parseStellaPrintedVatColumns(pages) || parseSequential475(pages) || parseSequential029(pages) || parseSequential033(pages) || parseSequential045(pages) || parseRoyalOfficePrintedColumns(pages) || parseReviewTwoFive(pages) || parseReviewFourteenFifteen(pages) || parseGammaPrintedColumns(pages) || parsePrintedQuantityProductOrder(pages) || parseDoplaPrintedColumns(pages) || parseArcobalenoPrintedColumns(pages) || parseHeaderDiscount344351(pages);
   if (complexHeader) {
     complexHeader.parseStrategy = 'supplier-header';
     complexHeader.separatePrintedTotals = true;
