@@ -5519,10 +5519,12 @@ function parsePositionedSctInvoice(pages) {
     const net = ws.find(w => w.x0 > price.x1 && /^(?:DSCT|Netto|Prezzo)$/i.test(w.text));
     const ivato = col(/^IVATO$/i);
     const extraNet = !netOnly && net?.text.toUpperCase() === 'DSCT' && col(/^Netto$/i);
+    const descHeader = col(/^Descrizione$/i);
     const pq = col(/^PQ$/i), local = col(/^Local$/i), mezzo = col(/^Mezzo$/i), serie = col(/^Serie$/i);
+    const descLocalBoundary = descHeader && local ? (descHeader.x1 + local.x0) / 2 : null;
     const entries = Object.entries({ qty, price, iva, amount, net, ivato, extraNet, pq, mezzo })
       .filter(([, w]) => w).map(([name, w]) => ({ name, x: w.x1 }));
-    return { bar, qty, local, pq, serie, netOnly: !!netOnly, cols: [...entries, ...discounts] };
+    return { bar, qty, local, pq, mezzo, serie, descLocalBoundary, netOnly: !!netOnly, cols: [...entries, ...discounts] };
   };
   let columns = null, netOnly = null, docQty = null, docNet = null, docTax = null, docTotal = null;
   const items = [], others = [];
@@ -5580,10 +5582,16 @@ function parsePositionedSctInvoice(pages) {
         skipped++; others.push([p.page, line]); continue;
       }
       const remaining = ws.slice(bi + 1).filter((_, j) => !used.has(j));
-      const descEnd = h.qty.x0 - 8;
+      // Local Descrizione 右侧紧邻 Mezzo 列，使用该列表头作为实际边界，避免把 CT/Scatola/QNT 数字带进本地品名。
+      const descEnd = h.mezzo ? h.mezzo.x0 - 2 : h.qty.x0 - 8;
       // 品名只取表头确定的文字区；拆开的百分号不能从数值列回流。
-      const desc = remaining.filter(w => w.x0 < descEnd && (!h.local || w.x0 < h.local.x0 - 6)).map(w => w.text).join(' ');
-      const local = h.local ? remaining.filter(w => w.x0 >= h.local.x0 - 6).map(w => w.text).join(' ') : '';
+      const descLocalBoundary = h.descLocalBoundary ?? (h.local ? h.local.x0 - 6 : null);
+      const desc = remaining
+        .filter(w => w.x0 < descEnd && (descLocalBoundary === null || w.x0 < descLocalBoundary))
+        .map(w => w.text).join(' ');
+      const local = h.local
+        ? remaining.filter(w => w.x0 >= descLocalBoundary && w.x0 < descEnd).map(w => w.text).join(' ')
+        : '';
       const netUnit = v.price * [1, 2, 3, 4, 5].reduce((factor, n) => factor * (1 - (v[`sct${n}`] ?? 0) / 100), 1);
       const taxFactor = 1 + v.iva / 100;
       const factor = h.netOnly ? 1 : taxFactor;
