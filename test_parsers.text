@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
+import os from 'node:os';
+
+os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL);
 
 const html = fs.readFileSync(new URL('./pdf_excel_1.html', import.meta.url), 'utf8');
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -34,19 +37,219 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(coreSlice, ctx);
 
-// 1. Test LUBEX 10775.pdf (if /tmp/test_10775.json exists)
-if (fs.existsSync('/tmp/test_10775.json')) {
-  const pages = JSON.parse(fs.readFileSync('/tmp/test_10775.json', 'utf8'));
-  const res = ctx.parseOrder(pages);
-  assert.ok(res, 'parseOrder(10775.pdf) should return a result');
-  ctx.guardCoreFields(res);
-  ctx.guardBarcodeFields(res);
-  assert.equal(res.count, 66, `expected 66 items (65 priced + 1 OMAGGIO), got ${res.count}`);
-  assert.equal(res.bad, 0, `expected 0 bad rows, got ${res.bad}`);
-  assert.equal(res.totalNet, 1994.11, `expected totalNet 1994.11, got ${res.totalNet}`);
-  assert.equal(res.docNet, 1994.11, `expected docNet 1994.11, got ${res.docNet}`);
-  assert.equal(res.docTotal, 2432.81, `expected docTotal 2432.81, got ${res.docTotal}`);
-  console.log('✓ 10775.pdf (LUBEX) regression passed: 66 items, 0 bad rows, net 1994.11, total 2432.81');
+// SDI 明细允许在页末开始、在下一页继续。货号必须保留原文，不得填入条码列。
+{
+  const pages = [{ page: 1, items: [] }, { page: 2, items: [] }];
+  const add = (pageIndex, y, entries) => {
+    for (const [str, x, w] of entries) pages[pageIndex].items.push({ str, x, y, w, h: 8 });
+  };
+  const row = (pageIndex, y, label, value, labelX, valueX) =>
+    add(pageIndex, y, [[label, labelX, Math.max(20, label.length * 5)], [value, valueX, Math.max(20, value.length * 5)]]);
+
+  add(0, 20, [['FATTURA ELETTRONICA', 100, 120]]);
+  add(0, 35, [['Versione FPR12', 100, 100]]);
+  add(0, 50, [['Dati del cedente / prestatore', 100, 160]]);
+  add(0, 65, [['Identificativo fiscale ai fini IVA:', 90, 115], ['IT02809450998', 210, 80]]);
+  row(0, 80, 'Denominazione:', 'BEST STORE DI HU YUNSA', 90, 155);
+  add(0, 100, [['Dati del cessionario / committente', 100, 180]]);
+  add(0, 120, [['Dati relativi alle linee di dettaglio della fornitura', 70, 250]]);
+  row(0, 140, 'Nr. linea:', '1', 70, 140);
+
+  const addDetail = (y, lineNo, code, description, quantity, price, amount) => {
+    if (lineNo !== 1) row(1, y, 'Nr. linea:', String(lineNo), 70, 140);
+    row(1, y + 10, 'Codifica articolo', ' ', 90, 210);
+    row(1, y + 20, 'Tipo:', 'Codice', 112, 140);
+    row(1, y + 30, 'Valore:', code, 112, 145);
+    row(1, y + 40, 'Descrizione bene/servizio:', description, 90, 200);
+    row(1, y + 50, 'Quantità:', String(quantity), 90, 130);
+    row(1, y + 60, 'Valore unitario:', String(price), 90, 150);
+    row(1, y + 70, 'Valore totale:', String(amount), 90, 145);
+    row(1, y + 80, 'IVA (%):', '22.00', 90, 120);
+  };
+  addDetail(10, 1, '8056157781417', 'PRODOTTO A', 2, 6.17, 12.34);
+  addDetail(120, 2, '0001', 'PRODOTTO B', 1, 5, 5);
+  row(1, 230, 'Totale imponibile/importo:', '17.34', 90, 170);
+  row(1, 245, 'Totale imposta:', '3.81', 90, 150);
+  row(1, 260, 'Importo totale documento:', '21.15', 90, 180);
+
+  const parsed = ctx.parseSdiEanFixed(pages);
+  assert.ok(parsed, 'SDI parser should read the signed two-page fixture');
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.withBarcode, 1);
+  assert.equal(parsed.docTotal, 21.15);
+  const barcodeIndex = parsed.rows[0].indexOf('条码');
+  const codeIndex = parsed.rows[0].indexOf('货号');
+  assert.equal(parsed.rows[1][barcodeIndex], '8056157781417');
+  assert.equal(parsed.rows[2][barcodeIndex], '');
+  assert.equal(parsed.rows[2][codeIndex], '0001');
+  assert.equal(ctx.parseOrder(pages).count, 2, 'normal parser route should select SDI parser');
+
+  const incomplete = structuredClone(pages);
+  incomplete[1].items = incomplete[1].items.filter(item => !(item.str === 'Valore totale:' && item.y === 80));
+  assert.equal(ctx.parseSdiEanFixed(incomplete), null, 'missing field in a cross-page row must reject the document');
+
+  const wrongSupplier = structuredClone(pages);
+  for (const item of wrongSupplier.flatMap(page => page.items)) {
+    if (item.str === 'IT02809450998') item.str = 'IT02809450990';
+  }
+  assert.equal(ctx.parseSdiEanFixed(wrongSupplier), null, 'supplier tax id remains part of the layout signature');
+  console.log('✓ SDI跨页明细保留原印货号、拒绝缺字段和错误供应商');
+}
+
+// FATE ONE 的表格分三页输出，商品码位于序号行后的 Cod.valore 行。
+{
+  const pages = [{ page: 1, items: [] }, { page: 2, items: [] }, { page: 3, items: [] }];
+  const add = (pageIndex, y, entries) => {
+    for (const [str, x, w] of entries) pages[pageIndex].items.push({ str, x, y, w, h: 8 });
+  };
+  const documentFooter = pageNumber => add(pageNumber - 1, 805.8, [
+    ['Fattura Nr. 467 del 19/03/2026', 19.8, 165],
+    ['Fattura generata con:', 268.8, 58],
+    ['Pag.' + pageNumber + '/', 550, 17],
+    ['3', 567.4, 4]
+  ]);
+  const tableHeader = (pageIndex, y) => add(pageIndex, y, [
+    ['NR', 21.8, 11.3], ['DESCRIZIONE', 49.6, 52.3], ["QUANTITA'", 260.5, 43.3],
+    ['PREZZO', 381.3, 30.8], ['IMPORTO', 454.9, 37.8], ['IVA NATURA IVA', 506.9, 66.2]
+  ]);
+  const product = (pageIndex, y, line, code, description, quantity, price, amount) => {
+    add(pageIndex, y, [
+      [String(line), 21.8, String(line).length * 4.5], [description, 49.6, 155],
+      [String(quantity), 294.9, 9], [String(price).replace('.', ',') + ' €', 376.5, 36],
+      [String(amount).replace('.', ',') + ' €', 457.1, 36], ['22 %', 502.2, 18.2], ['-', 547.5, 2.7]
+    ]);
+    add(pageIndex, y + 12, [['Cod.tipo: Codice, Cod.valore: ' + code, 49.6, 165]]);
+  };
+
+  add(0, 23.5, [['FATTURA', 521.2, 45]]);
+  add(0, 35.5, [['nr. 467 del 19/03/2026', 491.1, 100]]);
+  add(0, 80.5, [['FATE ONE SRLS', 25.8, 80]]);
+  tableHeader(0, 193.5);
+  product(0, 211.5, 1, '8053482225814', '12PZ PRODOTTO A', 2, 6.17, 12.34);
+  tableHeader(1, 43.5);
+  product(1, 61.5, 2, '0001', 'PRODOTTO B', 1, 5, 5);
+  add(2, 21.5, [['RIEPILOGO IVA', 119, 80], ['CALCOLO FATTURA', 384.3, 104]]);
+  add(2, 57.5, [['Totale imponibile', 309.5, 61], ['17,34 €', 540, 31]]);
+  add(2, 69.5, [
+    ['22%', 31.1, 16], ['Immediata', 143.8, 38], ['17,34 €', 215, 31],
+    ['3,81 €', 265.8, 27], ['Totale IVA', 309.5, 37], ['3,81 €', 544.5, 27]
+  ]);
+  add(2, 81.5, [['Totale documento', 309.5, 69], ['21,15 €', 540, 31]]);
+  documentFooter(1);
+  documentFooter(2);
+  documentFooter(3);
+
+  const parsed = ctx.parseFateOneEanInvoice(pages);
+  assert.ok(parsed, 'FATE ONE invoice signature and all three pages should match');
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.withBarcode, 1);
+  assert.equal(parsed.docNet, 17.34);
+  assert.equal(parsed.docTax, 3.81);
+  assert.equal(parsed.docTotal, 21.15);
+  assert.equal(ctx.parseOrder(pages).count, 2, 'normal parser route should select the FATE ONE parser');
+
+  const missingCode = structuredClone(pages);
+  missingCode[0].items = missingCode[0].items.filter(item => !item.str.includes('Cod.valore: 8053482225814'));
+  assert.equal(ctx.parseFateOneEanInvoice(missingCode), null, 'missing Cod.valore should reject the whole invoice');
+
+  const wrongSupplier = structuredClone(pages);
+  wrongSupplier[0].items.find(item => item.str === 'FATE ONE SRLS').str = 'OTHER SRLS';
+  assert.equal(ctx.parseFateOneEanInvoice(wrongSupplier), null, 'unknown supplier should be rejected');
+  console.log('✓ FATE ONE跨页商品码按序号关联，票尾汇总分开核对');
+}
+
+
+// A one-page USD proforma keeps its free-of-charge amount blank and warns explicitly.
+{
+  const pages = [{ page: 1, items: [] }];
+  const add = (y, entries) => {
+    for (const [str, x, w] of entries) pages[0].items.push({ str, x, y, w, h: 8 });
+  };
+  add(100, [['PROFORMA', 25, 55]]);
+  add(278.5, [
+    ['QUANTITY', 384, 48], ['UNIT', 439, 18], ['PRICE', 460, 30], ['AMOUNT', 503, 42]
+  ]);
+  add(283.7, [['DESCRIPTION', 123, 62]]);
+  add(289, [['(PCS)', 393, 24], ['(USD)', 451, 30], ['(USD)', 510, 30]]);
+  add(302.1, [
+    ['1', 37, 5], ['GA', 55, 12], ['-', 64, 4], ['2408T', 66, 26],
+    ['4 INCH T/T BARCODE PRINTER,', 123, 150], ['20', 400, 14],
+    ['US$93.00', 444, 58], ['US$1,860.00', 497, 80]
+  ]);
+  add(312.2, [['USB+SERIAL+Ethernet+WIFI+USB HOST, EU', 123, 200]]);
+  add(363.8, [
+    ['2', 37, 5], ['WIFI interface', 55, 55], ['WIFI interface card for GA-2408T', 123, 190],
+    ['10', 400, 14], ['US$10.00', 444, 58], ['FOC', 512, 20]
+  ]);
+  add(427.9, [['TOTAL', 391, 35], ['US$1,860.00', 497, 80]]);
+
+  const parsed = ctx.parseUsdProforma(pages);
+  assert.ok(parsed, 'strict USD proforma table signature should match');
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.withBarcode, 0);
+  assert.equal(parsed.rows[1][1], '');
+  assert.equal(parsed.rows[1][2], 'GA-2408T');
+  assert.match(parsed.rows[1][3], /4 INCH T\/T BARCODE PRINTER/);
+  assert.equal(parsed.rows[1][4], 20);
+  assert.equal(parsed.rows[1][5], 93);
+  assert.equal(parsed.rows[1][6], 1860);
+  assert.equal(parsed.rows[2][4], 10);
+  assert.equal(parsed.rows[2][5], 10);
+  assert.equal(parsed.rows[2][6], null);
+  assert.match(parsed.rows[2][3], /WIFI interface card for GA-2408T/);
+  assert.equal(parsed.rows[2][8], 'FOC');
+  assert.match(parsed.rows[2][9], /FOC/);
+  assert.equal(parsed.bad, 1);
+  assert.equal(parsed.docTotal, 1860);
+  assert.match(parsed.note, /USD/);
+
+  const routed = ctx.parseOrder(pages);
+  assert.ok(routed, 'normal parser route should select the USD proforma parser');
+  ctx.guardCoreFields(routed);
+  ctx.guardBarcodeFields(routed);
+  assert.equal(routed.count, 2);
+  assert.equal(routed.bad, 1);
+
+  const missingDescription = structuredClone(pages);
+  missingDescription[0].items = missingDescription[0].items.filter(item => item.str !== 'DESCRIPTION');
+  assert.equal(ctx.parseUsdProforma(missingDescription), null);
+
+  const missingTotal = structuredClone(pages);
+  missingTotal[0].items = missingTotal[0].items.filter(item => !(item.y === 427.9 && item.str === 'TOTAL'));
+  assert.equal(ctx.parseUsdProforma(missingTotal), null);
+
+  const wrongCurrency = structuredClone(pages);
+  for (const item of wrongCurrency[0].items) item.str = item.str.replace(/US\$/g, 'EUR ');
+  assert.equal(ctx.parseUsdProforma(wrongCurrency), null);
+
+  const shiftedAmountHeader = structuredClone(pages);
+  shiftedAmountHeader[0].items.find(item => item.str === 'AMOUNT').x += 50;
+  assert.equal(ctx.parseUsdProforma(shiftedAmountHeader), null);
+  console.log('✓ USD proforma reads printed columns, preserves FOC blank, and rejects incomplete signatures');
+}
+
+// 1. Test LUBEX 10775.pdf when its PDF.js coordinate cache is available.
+{
+  const configuredFixturePath = process.env.PDF_TEST_10775_FIXTURE;
+  const fixturePath = configuredFixturePath ||
+    new URL('./test-fixtures/10775.pages.json', import.meta.url);
+  if (fs.existsSync(fixturePath)) {
+    const pages = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    const res = ctx.parseOrder(pages);
+    assert.ok(res, 'parseOrder(10775.pdf) should return a result');
+    ctx.guardCoreFields(res);
+    ctx.guardBarcodeFields(res);
+    assert.equal(res.count, 66, `expected 66 items (65 priced + 1 OMAGGIO), got ${res.count}`);
+    assert.equal(res.bad, 0, `expected 0 bad rows, got ${res.bad}`);
+    assert.equal(res.totalNet, 1994.11, `expected totalNet 1994.11, got ${res.totalNet}`);
+    assert.equal(res.docNet, 1994.11, `expected docNet 1994.11, got ${res.docNet}`);
+    assert.equal(res.docTotal, 2432.81, `expected docTotal 2432.81, got ${res.docTotal}`);
+    console.log('✓ 10775.pdf (LUBEX) regression passed: 66 items, 0 bad rows, net 1994.11, total 2432.81');
+  } else if (configuredFixturePath) {
+    throw new Error(`PDF_TEST_10775_FIXTURE does not exist: ${configuredFixturePath}`);
+  } else {
+    console.log('↷ 10775 regression skipped: fixture missing; set PDF_TEST_10775_FIXTURE to a PDF.js cache JSON file');
+  }
 }
 
 // 2. Test multi-barcode guardBarcodeFields()
@@ -72,4 +275,1525 @@ if (fs.existsSync('/tmp/test_10775.json')) {
   assert.equal(r.rows[6][2], '✓');
   assert.match(r.rows[7][2], /非标准条码长度/);
   console.log('✓ guardBarcodeFields multi-format test passed (EAN-13, UPC-A, ITF-14, Code128, short SKU, truncated)');
+}
+
+const sample = (rows) => [{ page: 1, items: rows.flatMap(([y, cells]) => cells.map(([str, x, w]) => ({ str, x, y, w: w ?? str.length * 4, h: 8 }))) }];
+// 解析架构层保留模板、坐标、原印字段和来源证据。
+{
+  const template = ctx.getSupplierTemplate('mp-italia-fattura');
+  assert.equal(template.id, 'mp-italia-fattura');
+  assert.equal(ctx.getSupplierTemplate('missing-template'), null);
+  assert.equal(ctx.parseSupplierTemplate(sample([[10, [['常规表头', 20]]]]), 'mp-italia-fattura'), null);
+  assert.equal(ctx.findCoordinateBand(template, 'barcode').left, 70);
+  assert.equal(ctx.findCoordinateWord([{ x0: 69.99, text: 'out' }, { x0: 70, text: 'in' }], template, 'barcode').text, 'in');
+  assert.equal(ctx.findCoordinateWord([{ x0: 145, text: '商品' }], template, 'description').text, '商品');
+  assert.equal(ctx.readCoordinateText([{ x0: 145, text: '商品' }, { x0: 279, text: '续名' }], template, 'description', ' '), '商品 续名');
+
+  const normalized = ctx.normalizeInvoiceLine({
+    code: 'A1', barcode: '', description: '示例', quantity: 96, quantityRaw: '96',
+    unitPrice: 0.52, unitPriceRaw: '0,52', discountPercent: 8, discountPercentRaw: '8',
+    discountedUnitPrice: 0.478, discountedUnitPriceRaw: '0,478', amount: 45.93, amountRaw: '45,93',
+    source: { templateId: template.id, page: 2, y: 25 }
+  });
+  assert.equal(normalized.barcode, '');
+  assert.equal(normalized.amountRaw, '45,93');
+  assert.equal(normalized.source.templateId, 'mp-italia-fattura');
+  assert.equal(normalized.source.page, 2);
+  assert.equal(normalized.source.y, 25);
+  const amountCheck = ctx.checkDiscountedInvoiceLine(normalized, template.amountRules);
+  assert.equal(amountCheck.passed, true);
+  assert.equal(amountCheck.expected, 45.93);
+  assert.equal(amountCheck.basis, 'unit-price-discount');
+  const incompleteDiscountLine = ctx.normalizeInvoiceLine({
+    quantity: 96, quantityRaw: '96', unitPrice: 0.52, unitPriceRaw: '',
+    discountPercent: '', discountPercentRaw: '', discountedUnitPrice: 0.478,
+    discountedUnitPriceRaw: '0,478', amount: 45.89, amountRaw: '45,89'
+  });
+  const incompleteCheck = ctx.checkDiscountedInvoiceLine(incompleteDiscountLine, template.amountRules);
+  assert.equal(incompleteCheck.passed, true);
+  assert.equal(incompleteCheck.basis, 'displayed-discounted-unit-price');
+  assert.equal(incompleteCheck.exactDiscountedUnitPrice, null);
+
+  const legacy = ctx.adaptInvoiceResult({
+    parser: 'legacy-synthetic',
+    rows: [
+      ['条码', '货号', '品名', '单位', '数量', '单价', '折扣%', '折扣2(原文)', '折后单价', '金额(未税)', 'IVA'],
+      ['8001234567897', 'A100', '示例商品', 'PZ', 96, 0.52, '8 %', '6.25', 0.478, 45.93, 22]
+    ],
+    sourceRows: [{ page: 3, y: 40 }]
+  });
+  assert.equal(legacy.invoiceLines.length, 1);
+  assert.equal(legacy.invoiceLines[0].barcode, '8001234567897');
+  assert.equal(legacy.invoiceLines[0].discounts[0].percent, 8);
+  assert.equal(legacy.invoiceLines[0].discounts[1].percent, null, 'an unlabeled second discount must stay unknown');
+  assert.equal(legacy.invoiceLines[0].rawFields[7].value, '6.25');
+  assert.equal(legacy.invoiceLines[0].source.page, 3);
+  assert.equal(legacy.invoiceLines[0].amountCheck, null, 'unknown additional discounts must not be ignored by amount verification');
+  const unlabelledDiscounts = ctx.adaptInvoiceResult({
+    parser: 'legacy-synthetic',
+    rows: [
+      ['条码', '货号', '品名', '数量', '单价', '折扣1', '折扣2', '折后单价', '金额(未税)'],
+      ['8001234567897', 'A101', '多级折扣商品', 2, 10, '18', '6.25', 7.69, 15.38]
+    ]
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(unlabelledDiscounts.invoiceLines[0].discounts)), [
+    { raw: '18', percent: null }, { raw: '6.25', percent: null }
+  ]);
+  assert.equal(unlabelledDiscounts.invoiceLines[0].amountCheck, null);
+  const knownDiscount = ctx.adaptInvoiceResult({
+    parser: 'legacy-synthetic',
+    rows: [
+      ['条码', '货号', '品名', '单位', '数量', '单价', 'SCT 2 (%)', '折后单价', '金额(未税)', 'IVA'],
+      ['8001234567897', 'A100', '示例商品', 'PZ', 96, 0.52, '8', 0.478, 45.93, 22]
+    ]
+  });
+  assert.equal(knownDiscount.invoiceLines[0].discounts[0].percent, 8);
+  assert.equal(knownDiscount.invoiceLines[0].amountCheck.passed, true);
+  const wrongLegacy = ctx.adaptInvoiceResult({
+    parser: 'legacy-synthetic', rows: [knownDiscount.rows[0], [...knownDiscount.rows[1].slice(0, 8), 45.90, 22]]
+  });
+  assert.equal(wrongLegacy.invoiceLines[0].amountCheck.passed, false);
+
+  const localizedHeaders = ctx.adaptInvoiceResult({
+    parser: 'legacy-localized',
+    rows: [
+      ['ART.', 'Codice a barre', 'Descrizione', 'UM', "Q.TA'", 'PREZZO UM', 'Sc.M%', 'Prezzo S.', 'IMP.NETT', 'IVA'],
+      ['SKU-1', '8001234567897', 'ARTICOLO PROVA', 'PZ', '2', '1,00', '10', '0,90', '1,80', '22 %']
+    ]
+  }, sample([[48, [['SKU-1', 20], ['8001234567897', 70], ['ARTICOLO PROVA', 150], ['2', 300], ['1,00', 370], ['10', 420], ['0,90', 470], ['1,80', 520], ['22 %', 560]]]]));
+  const localizedLine = localizedHeaders.invoiceLines[0];
+  assert.equal(localizedLine.code, 'SKU-1');
+  assert.equal(localizedLine.barcode, '8001234567897');
+  assert.equal(localizedLine.description, 'ARTICOLO PROVA');
+  assert.equal(localizedLine.quantity, 2);
+  assert.equal(localizedLine.unitPrice, 1);
+  assert.equal(localizedLine.discountPercent, 10);
+  assert.equal(localizedLine.discountedUnitPrice, 0.9);
+  assert.equal(localizedLine.amount, 1.8);
+  assert.equal(localizedLine.vatRate, 22);
+  assert.equal(localizedLine.source.page, 1);
+  assert.equal(localizedLine.source.y, 48);
+
+  const grossTaxedAmount = ctx.adaptInvoiceResult({
+    parser: 'legacy-taxed-amount',
+    rows: [
+      ['条码', '货号', '品名', '数量', '单价', '折扣%', '折后单价', '含税单价', '金额', 'IVA', '核对'],
+      ['8001234567897', 'A102', '含税行金额', 12, '0.33', '8 %', '0.30', '0.37', '4.39', '22', '✓']
+    ]
+  });
+  assert.equal(grossTaxedAmount.invoiceLines[0].amountCheck.passed, true);
+  assert.equal(grossTaxedAmount.invoiceLines[0].amountCheck.basis, 'gross-from-vat');
+  assert.equal(grossTaxedAmount.invoiceLines[0].amountCheck.expected, 4.39);
+  assert.equal(grossTaxedAmount.invoiceLines[0].rawFields.length, grossTaxedAmount.rows[0].length);
+
+  const wrongExplicitGrossAmount = ctx.adaptInvoiceResult({
+    parser: 'legacy-taxed-amount',
+    rows: [
+      ['数量', '单价', '折扣%', '折后单价', '金额(含税)', 'IVA'],
+      [12, '0.33', '8 %', '0.30', '4.40', '22']
+    ]
+  });
+  assert.equal(wrongExplicitGrossAmount.invoiceLines[0].amountCheck.passed, false);
+  assert.equal(wrongExplicitGrossAmount.invoiceLines[0].amountCheck.expected, 4.39);
+
+  const unknownAmountBasis = ctx.adaptInvoiceResult({
+    parser: 'legacy-ambiguous-amount',
+    rows: [
+      ['数量', '单价', '折扣%', '折后单价', '金额', 'IVA'],
+      [12, '0.33', '8 %', '0.30', '4.40', '22']
+    ]
+  });
+  assert.equal(unknownAmountBasis.invoiceLines[0].amountCheck, null);
+
+  const nonAmountWarning = ctx.adaptInvoiceResult({
+    parser: 'legacy-ambiguous-amount',
+    rows: [
+      ['数量', '金额', '核对'],
+      [2, '3.00', '请核对（原票仅Manual编码，无EAN）']
+    ]
+  });
+  assert.equal(nonAmountWarning.invoiceLines[0].amountCheck, null);
+
+  const printedGrossPrecision = ctx.adaptInvoiceResult({
+    parser: 'legacy-taxed-amount',
+    rows: [
+      ['数量', '单价', '折扣%', '含税折后单价', '含税金额', 'IVA', '核对'],
+      [12, '1.88', '5 %', '2.17892', '26.14', '22', '✓']
+    ]
+  });
+  assert.equal(printedGrossPrecision.invoiceLines[0].grossUnitPrice, 2.17892);
+  assert.equal(printedGrossPrecision.invoiceLines[0].discountedUnitPrice, null);
+  assert.equal(printedGrossPrecision.invoiceLines[0].amountCheck.passed, true);
+  assert.equal(printedGrossPrecision.invoiceLines[0].amountCheck.basis, 'source-parser');
+
+  const ambiguousDiscountDirection = ctx.adaptInvoiceResult({
+    parser: 'legacy-discount-surcharge',
+    rows: [
+      ['数量', '单价', '折扣/加价(原文)', '金额(未税)'],
+      [30, '0.7632', '5% / +2%', '22.89']
+    ]
+  });
+  assert.equal(ambiguousDiscountDirection.invoiceLines[0].discounts[0].percent, null);
+  assert.equal(ambiguousDiscountDirection.invoiceLines[0].amountCheck, null);
+  console.log('✓ 模板注册、坐标边界、原印字段模型和金额层接口');
+}
+
+// MP Italia 的三位小数折后价按票面精度验算，行金额按原价与折扣计算。
+{
+  const mpItaliaInvoice = (discountedUnit = '0,478', amount = '45,93') => sample([
+    [10, [['Cod. a barre', 70], ['Quantità', 280], ['Prezzo', 360], ['% Sco', 405], ['scontato', 450], ['Importo', 500]]],
+    [25, [['A100', 10], ['8001234567897', 70], ['Prodotto prova', 150], ['96', 290], ['0,52', 360], ['8', 410], [discountedUnit, 450], [amount, 500]]],
+  ]);
+
+  const parsed = ctx.parseOrder(mpItaliaInvoice());
+  assert.equal(parsed.count, 1);
+  assert.equal(parsed.bad, 0);
+  assert.match(parsed.note, /逐行金额核对/);
+  assert.equal(parsed.rows[1][9], '✓');
+  assert.equal(parsed.rows[1][5], 0.52);
+  assert.equal(parsed.rows[1][6], 8);
+  assert.equal(parsed.rows[1][7], 0.478);
+  assert.equal(parsed.rows[1][8], 45.93);
+  assert.equal(parsed.invoiceLines.length, 1);
+  assert.equal(parsed.invoiceLines[0].source.templateId, 'mp-italia-fattura');
+  assert.equal(parsed.invoiceLines[0].amountCheck.passed, true);
+  assert.equal(parsed.invoiceLines[0].rawFields.length, parsed.rows[0].length);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(parsed.invoiceLines[0].rawFields.map(field => field.name))),
+    JSON.parse(JSON.stringify(parsed.rows[0]))
+  );
+  assert.equal(parsed.invoiceLines[0].rawFields.at(-1).value, parsed.rows[1].at(-1));
+
+  const wrongAmount = ctx.parseOrder(mpItaliaInvoice('0,478', '45,94'));
+  assert.equal(wrongAmount.bad, 1);
+  assert.match(wrongAmount.rows[1][9], /应为45\.93/);
+
+  const wrongDiscountedUnit = ctx.parseOrder(mpItaliaInvoice('0,477', '45,93'));
+  assert.equal(wrongDiscountedUnit.bad, 1);
+
+  const integerAmountInvoice = (amount = '1') => sample([
+    [10, [['Cod. a barre', 70], ['Quantità', 280], ['Prezzo', 360], ['% Sco', 405], ['scontato', 450], ['Importo', 500]]],
+    [25, [['A101', 10], ['8001234567897', 70], ['Prodotto intero', 150], ['10', 290], ['0,10', 360], ['0', 410], ['0,10', 450], [amount, 500]]],
+  ]);
+
+  const integerAmount = ctx.parseOrder(integerAmountInvoice());
+  assert.equal(integerAmount.count, 1);
+  assert.equal(integerAmount.bad, 0);
+  assert.equal(integerAmount.rows[1][8], 1);
+  assert.equal(integerAmount.rows[1][9], '✓');
+
+  const wrongIntegerAmount = ctx.parseOrder(integerAmountInvoice('2'));
+  assert.equal(wrongIntegerAmount.bad, 1);
+  assert.match(wrongIntegerAmount.rows[1][9], /应为1\.00/);
+  console.log('✓ MP Italia 折后单价精度、整数金额及错误金额/折后价负例');
+}
+
+
+// IDEM 的折后单价按未税行金额除以数量显示，金额仍由原价与折扣独立验算。
+{
+  const discountedUnitInvoice = (firstAfter = '3,0340', firstAmount = '30,34') => sample([
+    [30, [['8024151815285', 14.2], ['Guanto A', 81.2], ['PZ', 303.2], ['10', 345.3], ['3,9400', 379.7], ['23,00', 413.2], [firstAfter, 467.7], [firstAmount, 535.2], ['05', 565.3]]],
+    [45, [['8055386741759', 14.2], ['Cuffie B', 81.2], ['PZ', 303.2], ['24', 345.3], ['0,3990', 379.7], ['23,00', 413.2], ['0,3071', 467.7], ['7,37', 535.2], ['22', 565.3]]],
+  ]);
+
+  const parsed = ctx.parseOrder(discountedUnitInvoice());
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.bad, 0);
+  assert.equal(parsed.invoiceLines.length, 2);
+  assert.ok(parsed.invoiceLines[0].unitPrice > 0);
+  assert.ok(parsed.invoiceLines[0].source.templateId);
+  assert.match(parsed.note, /折后单价按原印精度/);
+  assert.equal(parsed.rows[1][parsed.rows[0].indexOf('折后单价')], 3.034);
+  assert.equal(parsed.rows[1][parsed.rows[0].indexOf('金额(未税)')], 30.34);
+
+  const wrongUnitPrice = ctx.parseOrder(discountedUnitInvoice('3,0341'));
+  assert.equal(wrongUnitPrice.bad, 1);
+  assert.match(wrongUnitPrice.rows[1].at(-1), /折后单价与行金额\/数量不符/);
+
+  const wrongAmount = ctx.parseOrder(discountedUnitInvoice('3,0340', '30,35'));
+  assert.equal(wrongAmount.bad, 1);
+  assert.match(wrongAmount.rows[1].at(-1), /金额应为30\.34/);
+  console.log('✓ IDEM 折后单价与未税行金额/数量对照，原价折扣和一分差异仍核验');
+}
+
+// LUMINARY 的 IVATO 按票面小数位截断，IMP 仍由未税行和 IVA 税额各自按分取整。
+{
+  const luminaryInvoice = (grossPrice = '4.01172', amount = '16.04') => sample([
+    [4, [['FATTURA', 262.70], ['LUMINARY IMPORT EXPORT SRL', 22.5]]],
+    [10, [['ART', 37.42], ['Codice Barra', 82.50], ['Descrizione', 234.06], ['QNT', 372.26], ['Prezzo', 401.23], ['SCT 3', 439.17], ['IVA', 477.97], ['IVATO', 505.97], ['IMP(€)', 541.35]]],
+    [30, [['A123', 25.5], ['8001234567897', 70.5], ['Prodotto A', 150], ['4', 384.05], ['3.390', 408.39], ['3', 444.26], ['%', 449.11], ['22', 476.33], ['%', 486.04], [grossPrice, 504], [amount, 548.64]]],
+    [50, [['P.TOT', 25.5], ['4', 384.05], ['16.04', 548.64]]],
+    [65, [['TOT', 25.5], ['4', 384.05], ['16.04', 548.64]]],
+    [90, [['Imposta (€)', 25.5]]],
+    [105, [['13.15', 267], ['2.89', 377], ['16.04', 550]]],
+  ]);
+
+  const parsed = ctx.parseOrder(luminaryInvoice());
+  assert.equal(parsed.count, 1);
+  assert.equal(parsed.bad, 0);
+  assert.equal(parsed.rows[1][7], 4.01172);
+  assert.equal(parsed.docNet, 13.15);
+  assert.equal(parsed.docTax, 2.89);
+  assert.equal(parsed.docTotal, 16.04);
+  assert.deepEqual(Array.from(parsed.summaryWarnings), []);
+  assert.match(parsed.note, /按原印小数位直接截断/);
+
+  const roundedGross = ctx.parseOrder(luminaryInvoice('4.01173'));
+  assert.equal(roundedGross.bad, 1);
+  assert.match(roundedGross.rows[1][9], /含税单价不符/);
+
+  const oneCentError = ctx.parseOrder(luminaryInvoice('4.01172', '16.05'));
+  assert.equal(oneCentError.bad, 1);
+  assert.match(oneCentError.rows[1][9], /含税金额应为16\.04/);
+  console.log('✓ LUMINARY IVATO 截断精度、分开取整的税额及一分钱负例');
+}
+
+// I D E M 背景图表头：箱数、箱规、数量不能被当作单价或折扣。
+{
+  const pages = sample([
+    [10, [['I D E M', 100]]],
+    [30, [['8001234567897', 22.5], ['Articolo A', 80], ['PZ', 310.5], ['1', 342.8], ['6', 365.2], ['6', 396], ['2,0300', 409.5], ['2,4766', 446.2], ['12,18', 519.8], ['22', 550.5]]],
+    [45, [['036000291452', 22.5], ['Articolo B', 80], ['PZ', 310.5], ['2', 342.8], ['6', 365.2], ['12', 390], ['1,0000', 409.5], ['1,2200', 446.2], ['12,00', 519.8], ['22', 550.5]]],
+  ]);
+  const r = ctx.parseOrder(pages);
+  assert.equal(r.count, 2);
+  assert.equal(r.bad, 0);
+  assert.equal(r.qtySum, 18);
+  assert.equal(r.totalNet, 24.18);
+  assert.equal(r.rows[1][r.rows[0].indexOf('数量')], 6);
+  assert.equal(r.rows[1][r.rows[0].indexOf('单价')], 2.03);
+  console.log('✓ I D E M 箱数/箱规/件数/两种单价不串列');
+}
+
+// SC/MG 的百分比与金额折让不同，描述内 EAN 和续行都必须保留。
+{
+  const pages = sample([
+    [5, [['PRODOTTI E SERVIZI SC/MG NATURA IVA', 50]]],
+    [10, [['NR', 21], ['DESCRIZIONE', 50], ['PREZZO', 320]]],
+    [30, [['1', 21], ['8001234567897', 49], ['Articolo A', 120], ['12', 231], ['0,94', 326], ['-', 375], ['10,00', 383], ['%', 408], ['10,152', 461], ['22', 502]]],
+    [40, [['continuazione', 49]]],
+    [50, [['2', 21], ['036000291452', 49], ['Articolo B', 120], ['10', 231], ['2,00', 326], ['-2,00', 383], ['18,00', 461], ['22', 502]]],
+  ]);
+  const r = ctx.parseOrder(pages);
+  assert.equal(r.count, 2);
+  assert.equal(r.bad, 0);
+  assert.equal(r.withBarcode, 2);
+  assert.equal(r.rows[1][0], '8001234567897');
+  assert.equal(r.rows[1][2], 'Articolo A continuazione');
+  assert.equal(r.rows[1][r.rows[0].indexOf('折扣%')], 10);
+  assert.equal(r.rows[2][r.rows[0].indexOf('折扣金额')], 2);
+  assert.equal(r.totalNet, 28.15);
+  console.log('✓ SC/MG 百分比折扣与金额折让分开，EAN和品名续行保留');
+}
+
+// Nr.Pezzi 是件数，不能拿 Cartoni 或 PZxCT 代替；空件数仍必须报警。
+{
+  const r = { rows: [['Codice Articolo', 'Descrizione', 'Cartoni', 'PZxCT', 'Nr.Pezzi', 'Prezzo Unitario', 'Importo', '核对'], ['8001234567897', 'Articolo A', 1, 6, '', 2, 12, '✓']] };
+  ctx.guardCoreFields(r);
+  assert.equal(r.bad, 1);
+  assert.match(r.rows[1].at(-1), /缺数量/);
+  console.log('✓ Nr.Pezzi 数量表头别名参加必填核验');
+}
+
+// 空折扣格不应抢占数量或单价列，第三个折扣格也要保留。
+{
+  const pages = sample([
+    [10, [['ART', 38], ['Codice', 82], ['Barra', 112], ['Descrizione', 198], ['QNT', 306], ['Prezzo', 332], ['SCT', 369], ['2', 385], ['SCT', 405], ['3', 421], ['SCT', 441], ['4', 457], ['IVA', 478], ['IVATO', 507], ['IMP(€)', 543]]],
+    [30, [['AX', 38], ['8001234567897', 81], ['Articolo 20', 198], ['6', 315], ['1.020', 336], ['0', 377], ['0', 413], ['22', 479], ['1.2444', 509], ['7.47', 551]]],
+    [45, [['BX', 38], ['036000291452', 85], ['Articolo B', 198], ['12', 311], ['0.500', 336], ['5%', 409], ['0', 449], ['22', 479], ['0.5795', 509], ['6.95', 551]]],
+    [65, [['TOT', 38], ['18', 311], ['14.42', 547]]],
+  ]);
+  const r = ctx.parseOrder(pages);
+  assert.ok(r);
+  assert.equal(r.count, 2);
+  assert.equal(r.bad, 0);
+  assert.equal(r.total, 14.42);
+  assert.equal(r.qtySum, 18);
+  assert.equal(r.rows[1][r.rows[0].indexOf('单价')], 1.02);
+  assert.equal(r.rows[2][r.rows[0].indexOf('折扣3%')], 5);
+  assert.equal(r.rows[2][r.rows[0].indexOf('折扣2%')], '');
+  console.log('✓ 多折扣票据按列识别');
+}
+
+// EAN 基线上下各有品名，运费不计入商品明细。
+{
+  const pages = sample([
+    [10, [['Cod.Int', 20], ['EAN', 76], ['Immagine', 123], ['Descrizione Prodotto', 163], ['Q.tà', 399], ['Prz.Base', 431], ['Sconto', 470], ['Prz Scontato', 501], ['Tot.Imp.', 559]]],
+    [30, [['Prima riga', 163]]],
+    [35, [['AX', 20], ['8001234567897', 58], ['24', 401], ['0,3600', 437], ['Ä', 456], ['23%', 474], ['0,2772', 516], ['6,65', 576]]],
+    [40, [['Seconda riga', 163]]],
+    [60, [['Totale parziale', 460], ['6,65', 562]]],
+    [75, [['Costi di Spedizione', 430], ['15,00', 562]]],
+    [90, [['Totale (I.V.A. esclusa)', 430], ['21,65', 562]]],
+    [105, [['I.V.A.', 480], ['4,76', 562]]],
+    [120, [['Totale (I.V.A. inclusa)', 430], ['26,41', 562]]],
+  ]);
+  const r = ctx.parseOrder(pages);
+  assert.ok(r);
+  assert.equal(r.count, 1);
+  assert.equal(r.bad, 0);
+  assert.equal(r.rows[1][0], '8001234567897');
+  assert.equal(r.rows[1][2], 'Prima riga Seconda riga');
+  assert.equal(r.rows[1][6], 0.2772);
+  assert.equal(r.total, 6.65);
+  assert.equal(r.docNet, 21.65);
+  assert.equal(r.docTax, 4.76);
+  assert.equal(r.docTotal, 26.41);
+  assert.equal(r.shipping, 15);
+  assert.equal(ctx.parseWinDevBarcodeOrder(sample([[10, [['EAN', 76], ['Sconto', 470]]]])), null);
+  console.log('✓ WinDev 条码订单、换行品名及运费');
+}
+
+// 票面整单折扣应在逐行含税金额之后计算，不能拿折后总额验证折前行。
+{
+  const pages = sample([
+    [10, [['ID', 24], ['COD.PROD.', 52], ['DESCRIZIONE', 150], ['Q.TA', 325], ['PREZZO', 374], ['%SC.', 433], ['TOTAL', 490], ['IVA', 542]]],
+    [30, [['1', 24], ['8001234567897', 52], ['Prodotto', 150], ['2', 330], ['10.00', 382], ['24.40', 493], ['22', 545]]],
+    [90, [['TOTALE IMPONIBILE', 432]]],
+    [103, [['14.00', 470]]],
+    [115, [['TOTALE IMPOSTA', 432]]],
+    [128, [['3.08', 470]]],
+    [140, [['Sconto', 370], ['Totale documento', 480]]],
+    [153, [['30', 386], ['17.08', 510]]],
+  ]);
+  const r = ctx.parseIdCodProdFattura(pages);
+  assert.equal(r.count, 1);
+  assert.equal(r.bad, 0);
+  assert.equal(r.rows[1][r.rows[0].indexOf('金额(含税)')], 24.40);
+  assert.equal(r.rows[1][0], '8001234567897');
+  assert.equal(r.total, 17.08);
+  assert.equal(r.docNet, 14);
+  assert.match(r.note, /整单折扣 30%/);
+  console.log('✓ 先验算含税明细，再核对整单折扣');
+}
+
+// 表头跨行时，一个空折扣格不能把 IVA、含税单价和金额移位。
+{
+  const pages = sample([
+    [5, [['PREZZO', 490]]],
+    [19, [['ID', 29], ['COD.PROD.', 54], ['DESCRIZIONE', 168], ['Q.TA', 344], ['PREZZO', 382], ['%SC.', 438], ['IVA', 474], ['SC', 508], ['TOTALE', 536]]],
+    [36, [['1', 29], ['8001234567897', 56], ['Prodotto', 168], ['2', 350], ['6.80', 395], ['22', 478], ['7.09', 507], ['14.19', 548]]],
+  ]);
+  const r = ctx.parseIdCodProdFattura(pages);
+  assert.equal(r.count, 1);
+  assert.equal(r.bad, 0);
+  assert.equal(r.rows[1][r.rows[0].indexOf('IVA')], 22);
+  assert.equal(r.rows[1][r.rows[0].indexOf('含税单价')], 7.09);
+  assert.equal(r.rows[1][r.rows[0].indexOf('金额(含税)')], 14.19);
+  console.log('✓ 跨行表头的含税单价和金额列');
+}
+
+// 条码锚点跨页继承，保留前导零和右侧成交单价；页脚允许角分拆词。
+{
+  const pages = [
+    ...sample([
+      [10, [['COD.PROD.', 13], ['DESCRIZIONE', 78], ['DESCRIZONE', 278], ['ART', 378], ['PREZZO', 428], ['%SC.', 458], ['Q.TA', 498], ['PREZZO', 518], ['SC', 546], ['TOTALE', 558]]],
+      [25, [['0800123456789', 13], ['Prodotto A', 78], ['商品甲', 278], ['000361', 378], ['5.3', 428], ['0', 458], ['3', 498], ['6.47', 518], ['19.40', 558]]],
+    ]),
+    ...sample([
+      [25, [['8001234567897', 13], ['Prodotto B', 78], ['6.5', 428], ['0', 458], ['2', 498], ['7.93', 518], ['15.86', 558]]],
+      [45, [['35', 558], ['26', 575]]],
+    ]),
+  ];
+  const r = ctx.parseOrder(pages);
+  assert.equal(r.count, 2);
+  assert.equal(r.bad, 0);
+  assert.equal(r.docTotal, 35.26);
+  assert.equal(r.rows[1][0], '0800123456789');
+  assert.equal(r.rows[1][1], '000361');
+  assert.equal(r.rows[1][7], 6.47);
+  assert.equal(r.rows[2][1], '');
+  assert.equal(r.rows[0].includes('IVA'), false);
+  console.log('✓ 双语条码订单跨页、成交单价及角分拆词');
+}
+
+// 用原价、连续折扣核对未税行金额，不用已舍入的折后单价回算。
+{
+  const pages = sample([
+    [2, [['WANJIA', 40]]],
+    [20, [['Codice a barre', 35, 55], ['Descrizione', 164], ['Qta', 279], ['Prezzo', 307], ['SC.Prezzo', 348], ['Scon.%1', 401], ['Scon.%2', 456], ['IMP(€)', 524]]],
+    [30, [['Prodotto', 107]]],
+    [35, [['8001234567897', 32], ['A', 107], ['12', 283], ['0,95', 314], ['0,86', 364], ['10', 440], ['10,26', 540]]],
+    [50, [['0800123456789', 32], ['Prodotto B', 164], ['2', 283], ['10,00', 314], ['7,20', 364], ['10', 440], ['20', 485], ['14,40', 540]]],
+    [70, [['Totale', 357], ['24,66', 521], ['EUR', 558]]],
+    [80, [['Imposta', 357]]], [90, [['5,43', 521], ['EUR', 558]]],
+    [105, [['Totale Documento', 359]]], [115, [['30,09', 500], ['€', 561]]],
+  ]);
+  const r = ctx.parseOrder(pages);
+  assert.equal(r.count, 2);
+  assert.equal(r.bad, 0);
+  assert.equal(r.totalNet, 24.66);
+  assert.equal(r.docNet, 24.66);
+  assert.equal(r.docTax, 5.43);
+  assert.equal(r.docTotal, 30.09);
+  assert.equal(r.rows[1][5], '');
+  assert.equal(r.rows[1][6], 0.86);
+  assert.equal(r.rows[2][5], 20);
+  assert.equal(r.netAmountColumn, true);
+  console.log('✓ WANJIA 条码、两级折扣及未税/IVA/含税页脚');
+}
+
+// Wenidea 给 WAN JIA 的发票同时印有未税单价和含税单价，必须先于按 Ivato netto 粗判的通用解析器。
+{
+  const pages = [{ page: 1, items: [] }];
+  const add = (y, entries) => {
+    for (const [str, x, w] of entries) pages[0].items.push({ str, x, y, w: w ?? Math.max(12, String(str).length * 4), h: 8 });
+  };
+  add(12, [['Wenidea Srl', 80], ['WAN JIA S.R.L.', 220]]);
+  add(100, [
+    ['Codice', 24], ['Barcode', 74], ['Descrizione', 137], ['U.M.', 313],
+    ['Quantità', 339], ['Prezzo', 382], ['Sconti', 414], ['Ivato netto', 464],
+    ['Importo', 518], ['C.I.', 557],
+  ]);
+  add(120, [
+    ['6309', 24], ['8033065863091', 74], ['Sbattitore elettrico 20W ricaricabile', 137],
+    ['PZ', 314], ['3,00', 354], ['3,9000', 384], ['4,7580', 478], ['11,70', 528], ['22', 557],
+  ]);
+  add(140, [
+    ['601-32', 24], ['8033065601327', 74], ['Cavo type C 2.1A 100cm bianco', 137],
+    ['PZ', 314], ['12,00', 354], ['3,3000', 384], ['-10,00', 414], ['3,6234', 478], ['35,64', 528], ['22', 557],
+  ]);
+  add(160, [['Totale', 80], ['47,34', 316], ['10,42', 540]]);
+  add(180, [['Totale documento EU', 402], ['57,76', 536]]);
+
+  const result = ctx.parseOrder(pages);
+  assert.ok(result);
+  const headers = result.rows[0];
+  const grossUnitIndex = headers.indexOf('含税单价');
+  assert.notEqual(grossUnitIndex, -1, "Wenidea's Ivato netto column must survive normal parser dispatch");
+  assert.equal(result.count, 2);
+  assert.equal(result.withBarcode, 2);
+  assert.equal(result.rows[1][grossUnitIndex], 4.758);
+  assert.equal(result.rows[2][grossUnitIndex], 3.6234);
+  assert.equal(result.bad, 0);
+  assert.equal(result.totalNet, 47.34);
+  assert.equal(result.docNet, 47.34);
+  assert.equal(result.docTax, 10.42);
+  assert.equal(result.docTotal, 57.76);
+  assert.equal(result.total, 57.76);
+  const wrongSupplier = structuredClone(pages);
+  wrongSupplier[0].items[0].str = 'Other Supplier Srl';
+  assert.equal(ctx.parseWenideaInvoice(wrongSupplier), null, 'Wenidea column signature must reject another supplier');
+  console.log('✓ Wenidea发票优先保留Ivato netto含税单价');
+}
+
+// 两个折扣栏与 Conai 重量无关，315 零金额行按原票保留。
+{
+  const pages = sample([
+    [2, [['Peso Conai', 40]]],
+    [20, [['Codice', 59], ['Descrizione', 247], ['U.M.', 393], ['Quantità', 414], ['Prezzo', 445], ['Sc.1%', 476], ['Sc.2%', 496], ['Imp. Netto', 520, 34], ['IVA', 563]]],
+    [35, [['8001234567897', 107], ['Prodotto A', 173], ['001234', 353], ['PZ', 396], ['2,00', 428], ['10,000', 459], ['10,00', 483], ['20,00', 502], ['14,40', 540], ['22', 564]]],
+    [50, [['8001234567897', 107], ['Prodotto A', 173], ['001234', 353], ['PZ', 396], ['1,00', 428], ['10,000', 459], ['0,00', 483], ['0,00', 502], ['0,00', 546], ['315', 563]]],
+    [65, [['Prodotto B', 173], ['001235', 353], ['PZ', 396], ['3,00', 428], ['3,000', 459], ['0,00', 483], ['0,00', 502], ['9,00', 546], ['22', 564]]],
+  ]);
+  const r = ctx.parseMissSpaceFattura(pages);
+  assert.equal(r.count, 3);
+  assert.equal(r.withBarcode, 2);
+  assert.equal(r.totalNet, 23.40);
+  assert.equal(r.bad, 0);
+  assert.equal(r.rows[1][1], '001234');
+  assert.equal(r.rows[1][7], 20);
+  assert.equal(r.rows[2][8], 0);
+  assert.match(r.rows[2].at(-1), /税码 315/);
+  assert.ok(!r.rows[0].includes('Conai重量'));
+  console.log('✓ Imp. Netto 两个折扣栏与税码 315 的零金额行');
+}
+
+// PZ、箱数、箱规、实际数量是独立列；不能拿汇总页随意凑出含税金额。
+{
+  const goods = Array.from({ length: 3 }, (_, i) => [20 + i * 15, [
+    ['8001234567897', 38], ['Prodotto', 110], ['PZ', 298], ['1', 326], ['20', 346],
+    ['20', 379], ['1,050', 408], ['15,0', 437], ['17,85', 499], ['22', 533],
+  ]]);
+  const pages = sample([[4, [['Rimessa diretta', 26]]], ...goods,
+    [95, [['Totale', 280], ['53,55', 499]]], [110, [['65,33', 499]]]]);
+  const r = ctx.parseIdemInvoice(pages);
+  assert.equal(r.count, 3);
+  assert.equal(r.withBarcode, 3);
+  assert.equal(r.bad, 0);
+  assert.equal(r.qtySum, 60);
+  assert.equal(r.totalNet, 53.55);
+  assert.equal(r.docTotal, undefined);
+  assert.equal(r.totalIsNet, true);
+  console.log('✓ PZ 箱规变体读取未税明细，不从页脚凑总计');
+}
+
+// 数量在品名前，货号在最右，金额按票面折后单价回算。
+{
+  const heading = [['BARCODE', 69], ["QTA'", 122], ['DESCRIZIONE', 142], ['PREZZO', 329], ['SCONTO', 372],
+    ['%', 392], ['PREZZO', 454], ['IMPORTO', 500], ['IVA', 528], ['ARTICOLO', 548]];
+  const expectedQty = [12, 6, 24];
+  const goods = expectedQty.map((q, i) => [35 + i * 15, [
+    ['8001234567897', 56], [String(q), 125], ['Prodotto A', 143], ['0,95', 351], ['10', 374],
+    ['0,86', 469], [(q * 0.86).toFixed(2).replace('.', ','), 505], ['22', 529], ['0000343', 546],
+  ]]);
+  const pages = sample([[15, heading], ...goods, [115, [['Totale', 485], ['36,12', 505]]]]);
+  const r = ctx.parseOrder(pages);
+  assert.equal(r.count, 3);
+  assert.equal(r.withBarcode, 3);
+  assert.equal(r.bad, 0);
+  assert.equal(r.total, 36.12);
+  assert.equal(r.qtySum, 42);
+  assert.equal(r.rows[1][1], '0000343');
+  const column = r.rows[0].indexOf('数量');
+  assert.deepEqual(Array.from(r.rows.slice(1), row => row[column]), expectedQty);
+  assert.equal(r.rows[1][r.rows[0].indexOf('单价')], 0.95);
+  assert.equal(r.rows[1][r.rows[0].indexOf('折后单价')], 0.86);
+  console.log('✓ 前置数量和两列 PREZZO 按票面折后金额验算');
+}
+
+// 只在文档内已验算通过的列能够唯一定位时恢复错位数量。
+{
+  const goods = Array.from({ length: 6 }, (_, i) => [24 + i * 16, [
+    ['8001234567897', 12], ['Prodotto', 100], [String(i + 2), 300], ['2.50', 370], [(2.5 * (i + 2)).toFixed(2), 500],
+    ...(i === 5 ? [['22', 550]] : []),
+  ]]);
+  const r = ctx.parseOrder(sample(goods));
+  assert.equal(r.count, 6);
+  assert.equal(r.bad, 0);
+  assert.equal(r.rows[6][r.rows[0].indexOf('数量')], 7);
+  assert.equal(r.rows[6][r.rows[0].indexOf('品名')], 'Prodotto');
+  console.log('✓ 通用版式只从稳定列回补原有数量');
+}
+
+// 箱规、箱数、总件数和小数单价分别读取。1.106 在小数点版不是 1106。
+{
+  const heading = [['DESCRIZIONE', 76], ['U.M.', 226], ['COLLI', 264], ['QUANTITA’', 294], ['PREZZO', 338],
+    ['SCONTO', 372], ['IMPORTO', 421], ['C.IVA', 458], ['EAN', 468]];
+  const goods = [0, 1, 2].map(i => [35 + i * 17, [['A0123', 17], ['Prodotto', 76], ['PZ', 231],
+    ['18', 251], ['2', 284], ['36.00', 303], ['1.106', 346], ['39.82', 433], ['22', 461], ['8001234567897', 476]]]);
+  const r = ctx.parseOrder(sample([[12, heading], ...goods]));
+  assert.equal(r.count, 3);
+  assert.equal(r.bad, 0);
+  assert.equal(r.qtySum, 108);
+  assert.equal(r.totalNet, 119.46);
+  assert.equal(r.rows[1][r.rows[0].indexOf('箱数')], 2);
+  assert.equal(r.rows[1][r.rows[0].indexOf('单价')], 1.106);
+  console.log('✓ EAN 右置版按 QUANTITA’ 取件数');
+}
+
+// 横版单价在件数左侧，品名位于商品上下两行。缺单价时保留原有条码和数量。
+{
+  const heading = [['Ean', 146], ['Descrizione', 293], ['Prezzo', 467], ['U.M.', 515], ['Colli', 595], ['Imponibile', 686], ['Totale', 787]];
+  const goods = Array.from({ length: 7 }, (_, i) => i).flatMap(i => {
+    const y = 35 + i * 23;
+    return [[y - 5, [['Prodotto lungo', 250]]], [y, [['000123', 30], ['8001234567897', 108], ['22', 393],
+      ...(i === 6 ? [] : [['0,50', 475]]), ['PZ', 520], ['10', 560], ['1', 603], ['5', 720], ['5', 800]]],
+    [y + 4, [['seconda riga', 268]]]];
+  });
+  const r = ctx.parseOrder(sample([[12, heading], ...goods]));
+  assert.equal(r.count, 7);
+  assert.equal(r.bad, 1);
+  assert.equal(r.qtySum, 70);
+  assert.equal(r.totalNet, 35);
+  assert.equal(r.rows[1][r.rows[0].indexOf('品名')], 'Prodotto lungo seconda riga');
+  assert.equal(r.rows[7][r.rows[0].indexOf('单价')], '');
+  assert.equal(r.rows[7][0], '8001234567897');
+  console.log('✓ 横版分列、跨行品名及单价缺失保留');
+}
+
+// 中文清单按明确表头取数量；品名日期不能串列，未确认的11位码不能消警告。
+{
+  const pages = sample([
+    [35, [['编号', 46], ['产品品名', 134], ['总数量', 218], ['价格', 244]]],
+    [45, [['4710623830705', 33, 40], ['BAMBOO MOCHI 10.2026', 77], ['6', 225], ['2.40', 239], ['10', 282]]],
+  ]);
+  const r = ctx.parseBad134Quantity(pages);
+  assert.equal(r.rows[1][2], 6);
+  assert.equal(r.rows[1][3], 2.4);
+  assert.match(r.rows[1][1], /10\.2026$/);
+  assert.equal(r.checked, false);
+  assert.equal(r.total, null);
+  const absent = JSON.parse(JSON.stringify(pages));
+  absent[0].items = absent[0].items.filter(i => !(i.y === 45 && i.x === 225));
+  const missing = ctx.parseBad134Quantity(absent);
+  ctx.guardCoreFields(missing);
+  assert.equal(missing.rows[1][2], '');
+  assert.equal(missing.bad, 1);
+  pages[0].items.find(i => i.str === '4710623830705').str = '78895300024';
+  assert.equal(ctx.parseBad134Quantity(pages), null);
+  console.log('✓ 中文清单日期不作数量、缺数量不猜填、11位原码不冒充条码');
+}
+
+// R&L / Use Family版式以完整表头和列位置区分数量、单价、折扣。
+{
+  const pages = sample([
+    [10, [['R&L SRL Use Family S.L. FATTURA Nº', 20]]],
+    [183, [['Codice', 16], ['Código Ean', 97], ['Descrizione', 173], ['Quantità', 374], ['Prezzo', 454], ['%', 500], ['Importo', 538]]],
+    [210, [['0232', 18], ['8436004452323', 99], ['PISTOLA SPRAY 1 L ROTONDA', 175], ['12', 399], ['0,96000', 451], ['10,00', 489], ['10,37', 548]]],
+  ]);
+  const r = ctx.parseRlUseFamilyInvoice(pages);
+  assert.equal(r.count, 1);
+  assert.equal(r.bad, 0);
+  assert.equal(r.rows[1][4], 12);
+  assert.equal(r.rows[1][5], 0.96);
+  assert.equal(r.rows[1][6], 10);
+  assert.equal(r.rows[1][7], 10.37);
+  pages[0].items = pages[0].items.filter(i => i.str !== 'Código Ean');
+  assert.equal(ctx.parseRlUseFamilyInvoice(pages), null);
+  console.log('✓ R&L数量、单价与折扣按原列读取，缺版式签名拒识');
+}
+
+// 统一扫描表头：列名优先，品名数字不参与数量/折扣推断，字段缺失不退回猜数。
+{
+  const make = () => sample([
+    [20, [['Codice',20],['EAN',80],['Descrizione',170],['Quantità',330],['Prezzo',400],['Sconto',460],['Importo',520]]],
+    [50, [['A01',20],['8001234567897',75],['MODELLO 5003- 10.2026',170],['6',340],['2.50',410],['10',470],['13.50',530]]],
+  ]);
+  const read = pages => ctx.parsePrintedColumnTable(ctx.scanPrintedColumns(pages));
+  const r = read(make());
+  assert.equal(r.parseStrategy,'printed-columns');
+  assert.equal(r.rows[1][2],'MODELLO 5003- 10.2026');
+  assert.equal(r.rows[1][3],6);
+  assert.equal(r.rows[1][4],2.5);
+  assert.equal(r.rows[1][7],13.5);
+  assert.equal(r.bad,0);
+  const absent = make();
+  absent[0].items=absent[0].items.filter(i=>!(i.y===50&&i.str==='6'));
+  const missing=read(absent);
+  assert.ok(missing);
+  assert.equal(missing.rows[1][3],'');
+  assert.equal(missing.bad,1);
+  const wrong=make();
+  wrong[0].items.find(i=>i.str==='13.50').str='14.00';
+  assert.equal(read(wrong).bad,1);
+  const noHeader=make();
+  noHeader[0].items=noHeader[0].items.filter(i=>i.str!=='Quantità');
+  const scan=ctx.scanPrintedColumns(noHeader);
+  assert.equal(ctx.parsePrintedColumnTable(scan),null);
+  assert.ok(scan.diagnostics.length>0);
+  const boxes=make();
+  boxes[0].items.push({str:'Colli',x:300,y:20,w:20,h:8});
+  assert.equal(read(boxes),null);
+  const multiline=make();
+  multiline[0].items.filter(i=>i.y===20&&i.x>=400).forEach(i=>i.y=31);
+  assert.equal(read(multiline).rows[1][3],6);
+  console.log('✓ 统一表头：缺字段保留、金额不符告警、多行表头、箱数不冒充数量');
+}
+
+// DOpla：Colli是箱数，原票行标记不能当作第二货号；缺字段不猜填。
+{
+  const make = () => sample([
+    [20, [['DOpla Srl PROPOSTA D\'ORDINE',20]]],
+    [100, [['Cod.',49.34],['EAN',95.17],['Descrizione',190.17],['UM',296.33],['Q.tà',320.67],['Colli',345.51],['Prezzo',370.84],['Sconti',414.34],['Tot. Riga',478.18],['IVA',513.01],['Consegna',531.01]]],
+    [120, [['3 11825',40],['8005090016858',83,43],['PIATTI PIANI D220',135],['CF',296.4],['45',321],['3',346],['3,580',371],['-45% -12%',415],['77,98',478],['22',513],['28/03/2025',531]]],
+    [150, [['Netto Merce',40]]],
+    [160, [['77,98',50]]],
+  ]);
+  const r=ctx.parseDoplaPrintedColumns(make());
+  assert.equal(r.count,1);assert.equal(r.bad,0);
+  assert.equal(r.rows[1][1],'11825');assert.equal(r.rows[1][11],'3');
+  assert.equal(r.rows[1][4],45);assert.equal(r.rows[1][5],3);
+  assert.equal(r.rows[1][6],3.58);assert.equal(r.rows[1][9],77.98);
+  const absent=make();absent[0].items=absent[0].items.filter(i=>!(i.y===120&&i.x===321));
+  const missing=ctx.parseDoplaPrintedColumns(absent);
+  assert.equal(missing.rows[1][4],null);assert.equal(missing.rows[1][5],3);assert.equal(missing.bad,1);
+  const wrong=make();wrong[0].items.find(i=>i.str==='77,98'&&i.y===120).str='78,98';
+  assert.equal(ctx.parseDoplaPrintedColumns(wrong).bad,1);
+  const changed=make();changed[0].items=changed[0].items.filter(i=>i.str!=='Colli');
+  assert.equal(ctx.parseDoplaPrintedColumns(changed),null);
+  console.log('✓ DOpla原行标记、货号、箱数分列，缺数量留空，错误金额继续报警');
+}
+
+// MILEMAX：原印折后价只用于显示校验，金额按原价连续折扣计算。
+{
+  const make=()=>sample([
+    [20,[['MILEMAX SRL',20]]],
+    [100,[['Codice a barre',34.56006912],['Descrizione',163.8003276],['Qta',278.94055788],['Prezzo',306.84061368],['SC.Prezzo',347.58069516],['Scon.%1',401.4008028],['Scon.%2',456.36091272],['IMP(€)',523.8010476]]],
+    [130,[['AA-TEST MODELLO',110]]],
+    [138,[['8001234567897',35,52],['6',280],['1,95 EUR',307],['1,57 EUR',348],['15',402],['5',457],['9,45 EUR',524]]],
+  ]);
+  const r=ctx.parseHeaderDiscount344351(make());
+  assert.equal(r.count,1);assert.equal(r.bad,0);assert.equal(r.rows[1][7],1.57);
+  assert.equal(r.rows[1][8],1.574625);assert.equal(r.rows[1][9],9.45);
+  const blankSecond=make();
+  blankSecond[0].items=blankSecond[0].items.filter(i=>!(i.y===138&&i.x===457));
+  blankSecond[0].items.find(i=>i.y===138&&i.x===402).str='10';
+  blankSecond[0].items.find(i=>i.y===138&&i.x===348).str='1,76 EUR';
+  blankSecond[0].items.find(i=>i.y===138&&i.x===524).str='10,53 EUR';
+  const singleDiscount=ctx.parseHeaderDiscount344351(blankSecond);
+  assert.equal(singleDiscount.bad,0);assert.equal(singleDiscount.rows[1][6],null);
+  assert.equal(singleDiscount.rows[1][7],1.76);assert.equal(singleDiscount.rows[1][8],1.755);
+  assert.equal(singleDiscount.rows[1][9],10.53);assert.equal(singleDiscount.rows[1][10],'✓');
+  assert.match(singleDiscount.note,/空白折扣按0%参与计算/);
+  const noDiscount=make();
+  noDiscount[0].items=noDiscount[0].items.filter(i=>!(i.y===138&&(i.x===402||i.x===457)));
+  noDiscount[0].items.find(i=>i.y===138&&i.x===307).str='1,85 EUR';
+  noDiscount[0].items.find(i=>i.y===138&&i.x===348).str='1,85 EUR';
+  noDiscount[0].items.find(i=>i.y===138&&i.x===524).str='11,10 EUR';
+  const undiscounted=ctx.parseHeaderDiscount344351(noDiscount);
+  assert.equal(undiscounted.bad,0);assert.equal(undiscounted.rows[1][5],null);
+  assert.equal(undiscounted.rows[1][6],null);assert.equal(undiscounted.rows[1][8],1.85);
+  assert.equal(undiscounted.rows[1][9],11.1);assert.equal(undiscounted.rows[1][10],'✓');
+  const wrongBlank=make();
+  wrongBlank[0].items=wrongBlank[0].items.filter(i=>!(i.y===138&&i.x===457));
+  wrongBlank[0].items.find(i=>i.y===138&&i.x===402).str='10';
+  wrongBlank[0].items.find(i=>i.y===138&&i.x===348).str='1,76 EUR';
+  wrongBlank[0].items.find(i=>i.y===138&&i.x===524).str='10,54 EUR';
+  const wrongBlankAmount=ctx.parseHeaderDiscount344351(wrongBlank);
+  assert.equal(wrongBlankAmount.bad,1);assert.match(wrongBlankAmount.rows[1][10],/差0.01/);
+  const wrong=make();wrong[0].items.find(i=>i.str==='9,45 EUR').str='9,46 EUR';
+  assert.equal(ctx.parseHeaderDiscount344351(wrong).bad,1);
+  const absent=make();absent[0].items=absent[0].items.filter(i=>!(i.y===138&&i.x===280));
+  const missing=ctx.parseHeaderDiscount344351(absent);assert.equal(missing.rows[1][3],null);assert.equal(missing.bad,1);
+  const changed=make();changed[0].items=changed[0].items.filter(i=>i.str!=='SC.Prezzo');
+  assert.equal(ctx.parseHeaderDiscount344351(changed),null);
+  console.log('✓ 原价连续折扣与显示折后价分离，不放宽金额校验，不倒推缺失数量');
+}
+
+// STAR TECH：同一列分两行印PREZZO NETTO，不能漏掉整数单价商品。
+{
+  const make=()=>sample([
+    [20,[['STAR TECH S.R.L',20]]],
+    [97,[['PREZZO',450.6],['NETTO',515.04]]],
+    [100,[['Qta',423.6],['SC%',489.6],['IMPORTO',548.04]]],
+    [101.2,[['COD.PROD',33.72],['CODICE A BARRE',101.16],['DESCRIZIONE',269.88]]],
+    [103,[['NETTO',452.16],['SC.%',518.04]]],
+    [140,[['A01',40],['8001234567897',100,52],['MODELLO 5003',190],['24',430],['0.64',455],['20',489],['0.51',515],['12.29',550]]],
+    [180,[['TOTALE',20]]],
+    [200,[['12.29',20],['2.70',280],['14.99',470]]],
+  ]);
+  const r=ctx.parseHeaderDiscount344351(make());
+  assert.equal(r.count,1);assert.equal(r.bad,0);
+  assert.equal(r.rows[1][4],0.64);assert.equal(r.rows[1][7],0.51);
+  assert.equal(r.rows[1][8],0.512);assert.equal(r.rows[1][9],12.29);
+  const wrong=make();wrong[0].items.find(i=>i.str==='0.51').str='0.52';
+  const mismatch=ctx.parseHeaderDiscount344351(wrong);
+  assert.equal(mismatch.rows[1][7],0.52);assert.equal(mismatch.bad,1);
+  const integer=make();integer[0].items.find(i=>i.str==='0.64').str='5';integer[0].items.find(i=>i.str==='0.51').str='4';integer[0].items.find(i=>i.str==='12.29'&&i.y===140).str='96';
+  assert.equal(ctx.parseHeaderDiscount344351(integer).count,1);
+  assert.equal(ctx.parseHeaderDiscount344351(integer).rows[1][4],5);
+  console.log('✓ 多行双NETTO表头、原价及显示价独立校验，整数单价不漏商品');
+}
+
+// ARCOBALENO：照片、EAN与跨行品名分列；未税和含税是不同金额。
+{
+  const make=()=>sample([
+    [20,[['NEW ARCOBALENO s.r.l.',12]]],
+    [100,[['Codice',13.4],['Descrizione',44.6],['Foto',166.1],['EAN',251.1],['Quantità',322],['UM',361.7],['Imponibile',387.2],['Sconto',432.5],['Imponibile',463.7],['IVA',517.6],['Tot. riga',540.3]]],
+    [112,[['articolo',13.4],['netto riga',463.7]]],
+    [140,[['21657',13.4],['PIATTAFORMA PORTAPACCHI',44.6],['8025520216573',251.1,52],['1',354.6],['PZ',361.7],['28,000',410.9],['28,000',491.6],['22,0',522.9],['34,160',559.7]]],
+    [153,[['CAS443',44.6]]],
+    [190,[['Totale merce',44.6]]],
+    [220,[['Totale Imponibile',259,60],['28,000',386.8]]],
+    [235,[['Totale Imposta',259,60],['6,160',386.8]]],
+    [250,[['Totale Documento',259,60],['34,16',386.8]]],
+  ]);
+  const r=ctx.parseArcobalenoPrintedColumns(make());
+  assert.equal(r.count,1);assert.equal(r.bad,0);
+  assert.equal(r.rows[1][0],'8025520216573');assert.equal(r.rows[1][2],'PIATTAFORMA PORTAPACCHI CAS443');
+  assert.equal(r.rows[1][7],28);assert.equal(r.rows[1][9],34.16);
+  assert.equal(r.docNet,28);assert.equal(r.docTax,6.16);assert.equal(r.docTotal,34.16);
+  const missing=make();missing[0].items=missing[0].items.filter(i=>!(i.y===140&&i.x===354.6));
+  assert.equal(ctx.parseArcobalenoPrintedColumns(missing).rows[1][4],null);
+  const codeMissing=make();codeMissing[0].items=codeMissing[0].items.filter(i=>!(i.y===140&&i.x===13.4));
+  assert.equal(ctx.parseArcobalenoPrintedColumns(codeMissing).count,1);
+  console.log('✓ 双行表头与照片列隔离，条码不吞品名，含税未税按原列读取');
+}
+
+// 专用表头商品的合计不得把票面含税总额写入未税金额列。
+{
+  const begin=scriptBody.indexOf('function appendTotalsRow(r)');
+  const end=scriptBody.indexOf('/* 必需项检查',begin);
+  assert.ok(begin>=0&&end>begin);
+  vm.runInContext(scriptBody.slice(begin,end),ctx);
+  const r={separatePrintedTotals:true,checked:true,total:122,totalNet:100,docNet:100,docTax:22,docTotal:122,rows:[['条码','品名','数量','金额(未税)','金额(含税)'],['8001234567897','TEST',2,100,122]]};
+  const out=ctx.appendTotalsRow(r);
+  assert.equal(out.at(-1)[1],'合计(明细)');assert.equal(out.at(-1)[2],2);
+  assert.equal(out.at(-1)[3],100);assert.equal(out.at(-1)[4],122);
+  r.rows[1][3]=null;
+  assert.equal(ctx.appendTotalsRow(r).at(-1)[3],'');
+  assert.equal(r.rows.length,2);
+  console.log('✓ 明细合计只进对应税种列，缺金额不补零，原票汇总独立导出');
+}
+
+// 数量乘式属于原文；折前金额与折后计算值不能混为同一字段。
+{
+  const make=()=>sample([
+    [20,[['ORDINE CLIENTE',4]]],
+    [100,[['ARTICOLO',151.5029],['U.M.',340.65362],['QUANTITA’',364.6997],['PREZZO UNITARIO',401.7612],['IMPORTO',471.9702],['SCONTO',531.5286],['Ali. IVA',570.4662]]],
+    [120,[['DET 001',4],['MODELLO 900 ML',86],['PZ',340],['10',365.1],['*',384],['9',393.6],['1,55000',422.1],['139,50',493.5],['25+14+5',534.4],['22',581.1]]],
+    [128,[['Codice Ean : 8001234567897',86]]],
+    [160,[['Aliq.Iva',304]]],
+    [180,[['Totale Imponibile',457]]],[184,[['85,48',543]]],
+    [196,[['Totale Iva',486]]],[200,[['18,81',553]]],
+    [212,[['Totale Fattura',470]]],[216,[['104,29',543]]],
+  ]);
+  const r=ctx.parsePrintedQuantityProductOrder(make());
+  assert.equal(r.count,1);assert.equal(r.bad,0);
+  assert.equal(r.rows[1][4],'10 * 9');assert.equal(r.rows[1][5],90);
+  assert.equal(r.rows[1][7],139.5);assert.equal(r.rows[1][9],85.48);
+  const missing=make();missing[0].items=missing[0].items.filter(i=>i.str!=='*');
+  const incomplete=ctx.parsePrintedQuantityProductOrder(missing);
+  assert.equal(incomplete.count,1);assert.equal(incomplete.rows[1][5],null);assert.equal(incomplete.bad,1);
+  const noPrice=make();noPrice[0].items=noPrice[0].items.filter(i=>i.str!=='1,55000');
+  const absent=ctx.parsePrintedQuantityProductOrder(noPrice);assert.equal(absent.rows[1][6],null);assert.equal(absent.rows[1][7],139.5);
+  const wrong=make();wrong[0].items.find(i=>i.str==='139,50').str='139,51';
+  assert.equal(ctx.parsePrintedQuantityProductOrder(wrong).bad,1);
+  const totals=ctx.appendTotalsRow(r);
+  assert.equal(totals.at(-1)[5],90);assert.equal(totals.at(-1)[7],139.5);assert.equal(totals.at(-1)[9],85.48);
+  console.log('✓ 数量乘式不丢因子，原印折前金额与折后计算值分别保留');
+}
+
+// EAN跨行仅限同一商品的描述区域；裸13位号码须通过EAN-13校验位。
+{
+  const make=()=>sample([
+    [20,[['Gamma di TEST',10],['C.F./P.Iva 01472620069',180],['Fattura',400]]],
+    [100,[['Codice',35.9375],['Descrizione',92.825],['Quantità',335.7375],['Prezzo',404.225],['Sconto',446.9],['Importo',498.55],['Iva',545.7]]],
+    [120,[['AB123',35.9375],['MODELLO PINK EAN',92.825],['144',342.85],['pz',359.31],['€ 2,52',407.98],['€ 362,88',497.05],['22',545.71]]],
+    [131,[['8001234567897 PLT 144',92.825]]],
+    [150,[['AB124',35.9375],['MODELLO B EAN 8001234567897',92.825],['1',342.85],['pz',359.31],['€ 1,00',407.98],['€ 1,00',497.05],['22',545.71]]],
+    [180,[['Tot. imponibile',362.3],['€ 363,88',507.5]]],
+    [195,[['Tot. Iva',362.3],['€ 80,05',515]]],
+    [215,[['Tot. documento',362.3],['€ 443,93',496.3]]],
+  ]);
+  const r=ctx.parseGammaPrintedColumns(make());assert.equal(r.count,2);assert.equal(r.bad,0);
+  assert.equal(r.rows[1][0],'8001234567897');assert.equal(r.rows[1][2],'MODELLO PINK PLT 144');
+  const missing=make();missing[0].items=missing[0].items.filter(i=>i.y!==131);
+  const absent=ctx.parseGammaPrintedColumns(missing);assert.equal(absent.rows[1][0],'');assert.equal(absent.rows[2][0],'8001234567897');
+  const unlabelled=make();unlabelled[0].items.find(i=>i.str==='MODELLO PINK EAN').str='MODELLO PINK';
+  const raw=ctx.parseGammaPrintedColumns(unlabelled);assert.equal(raw.rows[1][0],'8001234567897');assert.equal(raw.rows[1][2],'MODELLO PINK PLT 144');
+  const invalidBare=make();invalidBare[0].items.find(i=>i.str==='MODELLO PINK EAN').str='MODELLO PINK';invalidBare[0].items.find(i=>i.str==='8001234567897 PLT 144').str='8001234567890 PLT 144';
+  const invalid=ctx.parseGammaPrintedColumns(invalidBare);assert.equal(invalid.rows[1][0],'');assert.ok(invalid.rows[1][2].includes('8001234567890'));
+  const leadingBare=make();leadingBare[0].items.find(i=>i.str==='MODELLO B EAN 8001234567897').str='8059399004337 TUTTO CUCINA';
+  const leading=ctx.parseGammaPrintedColumns(leadingBare);assert.equal(leading.rows[2][0],'8059399004337');assert.equal(leading.rows[2][2],'TUTTO CUCINA');
+  const noPrice=make();noPrice[0].items=noPrice[0].items.filter(i=>!(i.y===120&&i.x===407.98));
+  assert.equal(ctx.parseGammaPrintedColumns(noPrice).rows[1][5],null);
+  const wrong=make();wrong[0].items.find(i=>i.str==='€ 362,88').str='€ 362,89';assert.equal(ctx.parseGammaPrintedColumns(wrong).bad,1);
+  console.log('✓ EAN跨行不借码，不丢PLT说明，不将未标注编码冒充显式EAN');
+}
+
+// 发票级现金折扣不分摊到商品；页脚IVA绝不变成商品。
+{
+  const labels=[['Totale lordo',64.1],['% e importo sconto cassa',360.25],['Spese trasporto',445.6],['Sp.incasso / Altre spese',501.55]];
+  const taxes=[['Imponibile',67.75],['Codice e Descrizione IVA',174.75],['% IVA',373.75],['Importo IVA',429.5]];
+  const p=sample([
+    [20,[['NS. FATTURA',34]]],
+    [100,[['Codice e Descrizione',31.85],['Ean',243.8],['U.M.',308.8],['Quantità',358.2],['P.zo Unit.',414.45],['% sconto',453.25],['Importo',516.4],['c.IVa',549.65]]],
+    [120,[['Art.001 - TEST',31.85],['8001234567897',243.8],['N.',308.8],['16',380],['1,70',430],['27,20',520],['22',555]]],
+    [300,labels],[313,[['27,20',70],['5,00',360],['1,36',405]]],
+    [340,taxes],[354.85,[['25,84',70],['22,00',375],['5,68',435]]],[353.85,[['22',175]]],
+    [360,[['TOTALE DOCUMENTO',484.35]]],[396.7,[['31,52',540]]],
+  ]);
+  const r=ctx.parseReviewFourteenFifteen(p);assert.equal(r.count,1);assert.equal(r.bad,0);assert.equal(r.totalNet,27.2);assert.equal(r.docNet,25.84);assert.equal(r.printedTotals.cashDiscountAmount,1.36);
+  assert.ok(r.printedSummaryRows.some(row=>row[0]==='现金折扣金额'&&row[1]===1.36));
+  console.log('✓ 原票现金折扣与商品折前金额独立，IVA页脚不是商品');
+}
+
+// 优惠行豁免只限该专用解析器元数据，普通缺码、缺价仍报警。
+{
+  const make=()=>({rows:[['条码','品名','数量','单价','核对'],['','PROMO',1,-1,'✓'],...Array.from({length:9},()=>['8001234567897','MODEL',1,1,'✓'])]});
+  const plain=make();ctx.guardCoreFields(plain);assert.match(plain.rows[1][4],/条码/);
+  const scoped=make();scoped.reviewTwoFiveLayout='em-beauty-v1';scoped.reviewTwoFiveBarcodeExemptions=[1];ctx.guardCoreFields(scoped);assert.equal(scoped.bad,0);
+  const missing=make();missing.reviewTwoFiveLayout='em-beauty-v1';missing.reviewTwoFiveBarcodeExemptions=[1];missing.rows[1][3]=null;ctx.guardCoreFields(missing);assert.match(missing.rows[1][4],/单价/);
+  console.log('✓ 原票优惠行窄豁免不扩大为全局名称豁免');
+}
+
+// EM 仅在整份单据所有行都吻合时采用三位小数折后单位价规则。
+{
+  const make = (secondAmount = '5,83') => {
+    const items = [];
+    const add = (str, x, y, w = String(str).length * 4) => items.push({ str, x, y, w, h: 8 });
+    add('Fattura Accompagnatoria Codice Barra Sconto Cassa', 20, 20, 220);
+    for (const [label, x] of [
+      ['Art.', 0], ['Codice', 56.7], ['Descrizione', 113.35], ['Um', 348.9], ['Qt', 375.9],
+      ['Prezzo', 400.5], ['Sc%', 435.9], ['Netto', 471.35], ['Importo', 509.7], ['IVA', 538.55],
+    ]) add(label, x, 100);
+    const addLine = (y, cells) => cells.forEach(([value, x]) => add(String(value), x, y));
+    addLine(120, [
+      ['1', 0], ['8001234567897', 56.7], ['ARTICOLO UNO', 113.35], ['PZ', 348.9], ['12', 375.9],
+      ['0,75', 400.5], ['10+10', 435.9], ['0,61', 471.35], ['7,30', 509.7], ['22', 538.55],
+    ]);
+    addLine(140, [
+      ['2', 0], ['8056157781417', 56.7], ['ARTICOLO DUE', 113.35], ['PZ', 348.9], ['8', 375.9],
+      ['0,90', 400.5], ['10+10', 435.9], ['0,73', 471.35], [secondAmount, 509.7], ['22', 538.55],
+    ]);
+    return [{ page: 1, items }];
+  };
+
+  const consistent = ctx.parseOrder(make());
+  assert.equal(consistent.reviewTwoFiveLayout, 'em-beauty-v1');
+  assert.equal(consistent.count, 2);
+  assert.equal(consistent.bad, 0);
+  assert.equal(consistent.rows[1].at(-1), '✓');
+  assert.equal(consistent.reviewTwoFiveDetails[0].expectedAmount, 7.3);
+  assert.match(consistent.note, /三位小数/);
+
+  const inconsistent = ctx.parseOrder(make('5,84'));
+  assert.equal(inconsistent.bad, 2);
+  assert.match(inconsistent.rows[1].at(-1), /中间舍入规则未印/);
+  assert.match(inconsistent.rows[2].at(-1), /中间舍入规则未印/);
+  console.log('✓ EM 整单三位小数门控通过，单行不符时所有金额提示保留');
+}
+
+// OUBO 045：三列 SCT 与页脚 SCT 后，单位价先取三位，再乘数量并计 IVA。
+{
+  const profile = [43.336, 89.625, 204.879, 306.141, 335.918, 383.367, 420.949, 459.949, 502.383, 532.184];
+  const labels = ['ART', 'Codice Barra', 'Descrizione', 'QNT', 'Prezzo', 'SCT', 'SCT 2', 'SCT 3', 'IVA', 'IMP(€)'];
+  const make = (amount = '6.73') => {
+    const items = [];
+    const add = (str, x, y, w = String(str).length * 3.2) => items.push({ str, x, y, w, h: 8 });
+    for (const [text, x] of [
+      ['OUBO SRL', 25], ['04615820984', 100], ['FATTURA', 190],
+      ['Numero di Fattura: 999', 250], ['Pagina : 1/1', 420],
+    ]) add(text, x, 20);
+    labels.forEach((text, index) => add(text, profile[index], 80));
+    for (const [text, x] of [
+      ['ART001', 29], ['8056157781417', 73], ['TEST PRODUCT', 159], ['12', 301], ['0.630', 330],
+      ['12%', 369], ['5%', 413], ['5%', 452], ['22', 491], [amount, 528],
+    ]) add(text, x, 110);
+    add('TOT', 29, 150);
+    add('SCT', 47.121, 150);
+    add('8%', 47.121, 165);
+    return [{ page: 1, items }];
+  };
+
+  const matching = ctx.parseOrder(make());
+  assert.equal(matching.count, 1);
+  assert.equal(matching.bad, 0);
+  assert.equal(matching.rows[1][9], 6.73);
+
+  const oneCentWrong = ctx.parseOrder(make('6.74'));
+  assert.equal(oneCentWrong.count, 1);
+  assert.equal(oneCentWrong.bad, 1);
+  assert.match(oneCentWrong.rows[1].at(-1), /与IMP原印不同/);
+  console.log('✓ OUBO 045 折后单位价三位小数规则通过，原印差一分仍报警');
+}
+
+// EURO MARKETING：整数价保留，折扣/金额/IVA不串列，小计及运输栏不是商品。
+{
+  const make=()=>sample([
+    [20,[['EURO MARKETING 90 S.R.L.',30]]],
+    [314.14,[['Codice',31],['Descrizione',121],['UM',308.51],['Quantità',326],['Prezzo EUR',377.55],['%Scon.',441.53],['Importo',492.79],['Iva',551.27]]],
+    [342.12,[['AB100',23],['MODELLO A',96],['NR',309.61],['2',344.65],['3',418.43],['5',470.61],['5,70',516.65],['22,0',554.43]]],
+    [360.12,[['EAN 8001234567897F',96]]],
+    [386.12,[['AB101',23],['MODELLO B',96],['NR',309.61],['1',344.65],['10',418.43],['5',470.61],['9,50',516.65],['22,0',554.43]]],
+    [399.12,[['EAN 8001234567897',96]]],
+    [463.31,[['CONTRIBUTO CONAI ASSOLTO.',95]]],
+    [615.22,[['Imponibili',35.29],['Imposte/Esenzioni',153.5]]],
+    [628.78,[['15,20',56.08],['3,34',210.06]]],
+    [651.22,[['Tot.Fattura',373.5]]],[670.45,[['18,54',389.47]]],
+    [674.45,[['15,20',60.47],['TOT',106.55],['3,34',213.35]]],
+    [699.22,[['VENDITA PORTO FRANCO VETTORE BANCALE',30],['1',433.53],['33,60',461.65],['33,60',504.65],['0,34',547.5]]],
+  ]);
+  const r=ctx.parseEuroMarketingPrintedColumns(make());assert.equal(r.count,2);assert.equal(r.bad,0);
+  assert.equal(r.rows[1][0],'8001234567897F');assert.equal(r.rows[1][5],3);assert.equal(r.rows[1][6],'5');assert.equal(r.rows[1][7],5.7);assert.equal(r.rows[1][8],22);
+  assert.equal(r.totalNet,15.2);assert.equal(r.docTotal,18.54);assert.ok(r.others.some(row=>/BANCALE/.test(row[1])));
+  const missing=make();missing[0].items=missing[0].items.filter(i=>!(i.y===342.12&&i.x>=325&&i.x<438));
+  const kept=ctx.parseEuroMarketingPrintedColumns(missing);assert.equal(kept.count,2);assert.equal(kept.rows[1][4],null);assert.equal(kept.rows[1][5],null);assert.equal(kept.rows[1][7],5.7);assert.equal(kept.bad,1);
+  const noTotal=make();noTotal[0].items=noTotal[0].items.filter(i=>i.str!=='Tot.Fattura');assert.equal(ctx.parseEuroMarketingPrintedColumns(noTotal).docTotal,null);
+  const broken=make();broken[0].items=broken[0].items.filter(i=>i.str!=='%Scon.');assert.equal(ctx.parseEuroMarketingPrintedColumns(broken),null);
+  console.log('✓ 完整表头区分原印折扣、行金额、IVA，缺字段保行且不从运输区补值');
+}
+
+// 实票列界回归：SCONTO原文、条码附注、独立货号和续行不得混入相邻格。
+{
+  const sales=sample([
+    [285,[['CODICE',39.75,31.5],['DESCRIZIONE',138.75,57.75],["Q.TA'",250.13,26.25],['PREZZO',288.38,31.5],['SCONTO',363,31.5],['PREZZO S.',436.88,47.25],['IMP.NETT',496.88,42],['IVA',550.88,15.75]]],
+    [297.75,[['8002013853743',20.25],['NATALE SACCHETTO 11*14.5*6.5cm',98.25,123.75],['96',273],['0,28',309.75],['18 %',330.75],['6.25',387.75],['0.22',434.25],['20,66',522.75],['22 %',553.5]]],
+    [700,[['ASPETTO ESTERIORE BENI',20],['IMPONIBILE %',100],['3614,13',500]]]
+  ]);
+  const run=pages=>ctx.parseBoundedPrintedInvoice(pages,ctx.scanPrintedColumns(pages));
+  const s=run(sales);assert.equal(s.count,1);assert.equal(s.rows[1][1],'');assert.equal(s.rows[0][7],'折扣2(原文)');assert.equal(s.rows[1][6],'18 %');assert.equal(s.rows[1][7],'6.25');assert.equal(s.rows[1][8],.22);assert.equal(s.rows[1][9],20.66);assert.equal(s.rows[1][10],22);assert.equal(s.total,20.66);assert.equal(s.checked,false);
+  const onlyFirst=structuredClone(sales);onlyFirst[0].items=onlyFirst[0].items.filter(i=>i.str!=='6.25');
+  const first=run(onlyFirst);assert.equal(first.rows[1][6],'18 %');assert.equal(first.rows[1][7],'');assert.equal(first.rows[1][8],.22);
+  const onlySecond=structuredClone(sales);onlySecond[0].items=onlySecond[0].items.filter(i=>i.str!=='18 %');
+  const second=run(onlySecond);assert.equal(second.rows[1][6],'6.25');assert.equal(second.rows[1][7],'');assert.equal(second.rows[1][8],.22);
+  const noVat=structuredClone(sales);noVat[0].items=noVat[0].items.filter(i=>i.str!=='IVA');assert.equal(run(noVat),null);
+  const changed=structuredClone(sales);changed[0].items.find(i=>i.str==='PREZZO S.').x+=12;assert.equal(run(changed),null);
+  const sofia=sample([
+    [276.51,[['Codice',47.05,24.66],['Codice a barra',100.7,53.95],['Descrizione',214.28,42.63],['Quantità',337.75,31.83],['Prezzo',386.6,25.25],['Sconto',431.86,24.66],['P. Scontato',462.13,42],['Importo',508.88,28.85],['Iva',544.24,10.75]]],
+    [289.7,[['000046',40.76],['8400120000461*',92.9,65.83],['BUSTA(ROSSO)12*15*6CM',166.63,101.81],['36 PZ',348.24],['€ 0,12',393.8],['5%',439.65],['€ 0,114',469.92],['€ 4,10',516.07],['22',546.04]]],
+    [301.7,[['101188-1',40.76],['8054251011881-1*',92.9,65.83],['BUSTA VINO',166.63],['12 PZ',348.24],['€ 0,21',393.8],['5%',439.65],['€ 0,1995',469.92],['€ 2,39',516.07],['22',546.04]]]
+  ]);
+  const b=run(sofia);assert.equal(b.count,2);assert.equal(b.rows[1][0],'8400120000461');assert.equal(b.rows[1][1],'000046');assert.equal(b.rows[1][2],'BUSTA(ROSSO)12*15*6CM');assert.equal(b.rows[1][11],'*');assert.equal(b.rows[2][0],'8054251011881');assert.equal(b.rows[2][11],'-1*');
+  const order=sample([
+    [247,[['EAN',48.7],['Cod.Art.',105.4],['Descrizione',209.25],['Data cons.',315.2],['U.M.',355.25],['Quantità',385.15],['Pr. Un.',429.35],['Sc.M%',461.7],['Sc.1%',487.1],['Imp. Netto',519],['IVA',562.3]]],
+    [675.75,[['8032909961146',24.95],['11564',87.45],['LA COLORERIA COLORANTI ML 45 SFUSI',146.2,128.16],['PZ',357.55],['12',411],['1,39',444.6],['10',501.25],['15,01',539],['22',561.6]]],
+    [686.7,[['GIALLO LIMONE',146.2]]],
+    [730,[['footer',146.2]]]
+  ]);
+  order[0].tableGrid={x:[22.7,86.45,143.7,305.8,350.2,372,419.35,458.7,483.55,508.4,555,576.5],y:[239,249.65,722.15]};
+  const o=run(order);assert.equal(o.count,1);assert.equal(o.rows[1][0],'8032909961146');assert.equal(o.rows[1][1],'11564');assert.equal(o.rows[1][2],'LA COLORERIA COLORANTI ML 45 SFUSI GIALLO LIMONE');assert.equal(o.total,15.01);
+  const noGrid=structuredClone(order);delete noGrid[0].tableGrid;assert.equal(run(noGrid),null);
+  console.log('✓ 三种完整表头严格门控，IVA/条码附注/货号/品名续行不串格');
+}
+
+// SCT 5必须保留独立折扣列，数值列拆出的百分号不能回流品名。
+{
+  const p=sample([
+    [163.5,[['ART',37.42],['Codice Barra',82.5,50.23],['Descrizione',216.06],['QNT',336.26,18.23],['Prezzo',365.23,26.29],['SCT 2',403.17,22.39],['SCT 5',439.17,22.39],['IVA',477.97,13.79],['IVATO',505.97,25.29],['IMP(€)',541.35,25.8]]],
+    ...[181.5,199.5].map((y,i)=>[y,[['318529',25.5],['8447655085297',70.5,63.07],[i?'MODELLO 100%':'FOGLIETTI ADESIVI',150,90],['48',348.05,9.7],['0.750',372.39,21.36],['35',405.83,9.7],['%',415.54,7.37],['0',447.95,4.85],['22',476.33,9.7],['%',486.04,7.37],['0.59475',504,31.06],['28.55',548.64,21.36]]])
+  ]);
+  const r=ctx.parsePositionedSctInvoice(p);assert.ok(r);assert.equal(r.count,2);assert.equal(r.bad,0);assert.equal(r.rows[1][2],'FOGLIETTI ADESIVI');assert.equal(r.rows[2][2],'MODELLO 100%');assert.equal(r.rows[1][r.rows[0].indexOf('SCT 5(折扣%)')],0);assert.equal(r.rows[1][r.rows[0].indexOf('折扣2%')],35);
+  console.log('✓ SCT 5按表头保留，品名内真实百分号不删除，列外百分号不拼入');
+}
+
+// 492号：相邻数值列不能因SC%的“+5”被拼成“0,990+5”。
+{
+  const cleanWords=vm.runInContext('clean',ctx);
+  const words=[{text:'0,990',x0:396,x1:418.43},{text:'+5',x0:435.6,x1:447.11}];
+  const separated=cleanWords(words);assert.equal(separated.length,2);assert.equal(separated[0].text,'0,990');assert.equal(separated[1].text,'+5');
+  const near=cleanWords([{text:'10',x0:430,x1:438},{text:'+5',x0:439,x1:447}]);assert.equal(near.length,1);assert.equal(near[0].text,'10+5');
+  const name=cleanWords([{text:'1300',x0:100,x1:116},{text:'+',x0:125,x1:129},{text:'CAROTA',x0:135,x1:159}]);assert.equal(name[0].text,'1300+');
+  const read=ctx.readItem(cleanWords([{text:'AB123',x0:20,x1:45},{text:'BOTTIGLIA',x0:100,x1:140},{text:'Nr',x0:305.52,x1:314.76},{text:'48,00',x0:342.6,x1:365.03},...words,{text:'0,941',x0:469.56,x1:491.99},{text:'22',x0:502.44,x1:512.27},{text:'45,168',x0:532.44,x1:559.79}]));
+  assert.equal(read.nums[1].text,'0,990');assert.equal(read.disc,'+5');
+  console.log('✓ 跨列+5不吞单价，同格10+5与品名中的加号保留原行为');
+}
+
+// 无SCT表头仍按原印IVA/IVATO/IMP读取，P.TOT与TOT不可作为商品。
+{
+  const make=()=>sample([
+    [194.25,[['ART',37.42,15.9],['Codice Barra',82.5,50.23],['Descrizione',252.06,45.62],['QNT',408.26,18.23],['Prezzo',437.23,26.29],['IVA',477.97,13.79],['IVATO',505.97,25.29],['IMP(€)',541.35,25.8]]],
+    [212.25,[['2208352',25.5],['8435632083527',70.5,63.07],['PANTOFOLE',150],['12',420.05],['0.940',444.39],['22',476.33],['%',486.04],['1.1468',507.04],['13.76',548.64]]],
+    [240,[['P.TOT',380],['12',420.05],['13.77',548.64]]],
+    [260,[['TOT',380],['12',420.05],['13.77',548.64]]],
+    [280,[['BANCA',150],['99.99',548.64]]]
+  ]);
+  const run=p=>ctx.parseBoundedPrintedInvoice(p,ctx.scanPrintedColumns(p));
+  const r=run(make());assert.equal(r.count,1);assert.equal(r.bad,0);assert.equal(r.rows[1][5],.94);assert.equal(r.rows[1][7],1.1468);assert.equal(r.rows[1][8],13.76);assert.equal(r.rows[1][9],22);
+  assert.equal(r.total,13.76);assert.equal(r.docTotal,13.77);assert.equal(r.summaryWarnings.length,1);assert.ok(r.others.some(row=>/P.TOT/.test(row[1])));
+  const missing=make();missing[0].items=missing[0].items.filter(i=>i.str!=='IVA');assert.equal(run(missing),null);
+  const noQty=make();noQty[0].items=noQty[0].items.filter(i=>!(i.y===212.25&&i.str==='12'));const absent=run(noQty);assert.equal(absent.count,1);assert.equal(absent.rows[1][4],'');assert.equal(absent.bad,1);
+  const changed=make();changed[0].items.find(i=>i.str==='IVATO').x+=15;assert.equal(run(changed),null);
+  console.log('✓ 无折扣版IVA不猜列，分页小计不混商品，总额差异不消警');
+}
+
+// 147号：严格完整的汇总行保留原文，不从千位空格中伪造商品。
+{
+  const pages=sample([
+    [100,[['CODE ARTICLE',20],['DESCRIPTION',120],['QUANTITE',360],['PRIX',430]]],
+    [120,[['1703283',20],['PVC TRANSPARENTE',120],['20',360],['5,79',430],['115,80',510]]],
+    [150,[['Importo lordo Tasse escluse',20],['1',490],['006,50',510]]],
+    [180,[['Data di scadenza Importo M. Pagamento NETTO DA PAGARE:',20],['1',490],['006,50',510],['EUR',550]]],
+    [210,[['1701113',20],['Importo lordo MODELLO',120],['15',360],['4,74',430],['71,10',510]]]
+  ]);
+  const r=ctx.parseOrderRaw(pages);assert.ok(r);assert.equal(r.count,2);
+  assert.ok(r.others.some(row=>row[1]==='Importo lordo Tasse escluse 1 006,50'));
+  assert.ok(r.others.some(row=>row[1].includes('NETTO DA PAGARE: 1 006,50 EUR')));
+  assert.ok(r.rows.some(row=>row.some(cell=>String(cell).includes('Importo lordo MODELLO'))));
+  console.log('✓ 完整金额汇总不当商品，包含相同词语的真实品名不删除');
+}
+
+// 131生产派发精确限制到已核验单据号，其他供应商或变体必须回退。
+{
+  assert.equal(ctx.parseSequential131([]),null);
+  const foreign=sample([[80,[['Alpidee SRL',40],['03163640216',200],['RE-2600767',420]]]]);
+  assert.equal(ctx.parseSequential131(foreign),null);
+  const changedId=sample([[80,[['Alpidee SRL',40],['03163640216',200],['RE-2600766',420]]]]);
+  assert.equal(ctx.parseSequential131(changedId),null,'matching invoice ID alone is insufficient without all six signed pages');
+  console.log('✓ 131解析器拒绝非目标单据号和不完整页组');
+}
+
+// 131：完全合成的六页样本，无PDF、缓存或外部文件依赖；只保留解析器要求的供应商/单据签名。
+{
+  const labels=['Pos.','Articoli / Descrizione','Imballo','Quantità','Prezzo €','Sconto %','Prezzo unit. netto €','Totale €'];
+  const headerX=[45.1,65.9,215.25,292.1,355.15,406.9,442.25,537.25];
+  const barcodes=['0000000000017','0000000000024','0000000000031','0000000000048','0000000000055','0000000000062','0000000000079','0000000000086','0000000000093','0000000000109','0000000000116','0000000000123'];
+  const plain=value=>JSON.parse(JSON.stringify(value));
+  const money=value=>value.toFixed(2).replace('.',',');
+  const make=()=>Array.from({length:6},(_,pi)=>{
+    const rows=[
+      [30,[['Alpidee SRL',40],['03163640216',200]]],
+      [50,[['RE-2600766',420]]],
+      [70,[[`${pi+1}/6`,540]]],
+      [100,labels.map((label,i)=>[label,headerX[i]])],
+    ];
+    if(pi===0)rows.push(
+      [15,[['Alpidee GmbH/Srl',40]]],
+      [120,[['1',45.1],['DDT n. SYNTHETIC-DELIVERY',135]]],
+      [140,[['2',45.1],['Ordine n. SYNTHETIC-ORDER',135]]]
+    );
+    if(pi===1)rows.push(
+      [260,[['continued on synthetic page two',130]]],
+      [280,[['Ean Code',330],[barcodes[1],420]]]
+    );
+    for(let local=0;local<2;local++){
+      const index=pi*2+local, quantity=index+1, y=(pi===1?330:180)+local*60;
+      const cells=[
+        [String(index+3),45.1],[index===0?'000123':`SYN-${String(index+1).padStart(3,'0')}`,70],
+        ['2',190],['CT',220],[String(quantity),260],['PZ',300],
+        [index===3?'5,00':'2,50',355],[ '2,50',450],[money(quantity*2.5),540],
+      ];
+      if(index===2||index===3)cells.push([index===3?'50':'0',410]);
+      rows.push([y,cells],[y+10,[[`Synthetic product ${index+1}`,130]]]);
+      if(index!==1)rows.push([y+20,[['Ean Code',330],[barcodes[index],420]]]);
+    }
+    // 与次页EAN同纵坐标的本页批次文字，不能被当成次页条码候选。
+    if(pi===0)rows.push([280,[['LOT-SYNTHETIC-PAGE-ONE',420]]]);
+    if(pi===5)rows.push(
+      [500,[['Importo merce',40],['Spese di trasporto',200]]],
+      [512.2,[['195,00 €',120],['5,00 €',240]]],
+      [530,[['Spese',40],['Sconto fattura',200]]],
+      [570,[['Imponibile',300],['IVA',400],['Importo IVA',460]]],
+      [585,[['100,00 €',300],['22',400],['22,00 €',460]]],
+      [600,[['100,00 €',300],['10',400],['10,00 €',460]]],
+      [650,[['Importo totale',500]]],
+      [662.2,[['232,00 €',520]]],
+      [680,[['Totale netto',500]]],
+      [692.2,[['232,00 €',520]]]
+    );
+    rows.push([760,[['Alpidee SRL',40]]]);
+    return {...sample(rows)[0],page:pi+1};
+  });
+  const run=pages=>{
+    const r=ctx.parseOrder(pages);
+    assert.ok(r,'complete synthetic six-page fixture must parse through parseOrder');
+    assert.equal(r.parseStrategy,'supplier-header');
+    assert.equal(r.sourceRows.length,12,'supplier-specific source rows must survive production dispatch');
+    return r;
+  };
+  const r=run(make());
+  assert.equal(r.count,12);assert.equal(r.rows.length,13);assert.equal(r.bad,0);assert.equal(r.checked,true);
+  assert.equal(r.withBarcode,12);assert.equal(r.separatePrintedTotals,true);
+  assert.equal(r.headerAudit.scannedPages,6);assert.equal(r.headerAudit.strategy,'supplier-header');
+  assert.deepEqual(plain(r.rows[0]),['条码','原印货号','品名','包装数量','包装单位','数量','销售单位','单价','折扣(原印)','折后单价','金额','核对']);
+  assert.deepEqual(plain(r.sourceRows.map(row=>row.position)),Array.from({length:12},(_,i)=>i+3));
+  assert.deepEqual(plain(r.sourceRows.map(row=>row.page)),[1,1,2,2,3,3,4,4,5,5,6,6]);
+  assert.deepEqual(plain(r.sourceRows.map(row=>row.quantity)),Array.from({length:12},(_,i)=>i+1));
+  assert.equal(r.sourceRows.reduce((sum,row)=>sum+row.quantity,0),78);
+  assert.deepEqual(plain(r.sourceRows.map(row=>row.amount)),Array.from({length:12},(_,i)=>(i+1)*2.5));
+  assert.deepEqual(plain(r.sourceRows.map(row=>row.barcode)),barcodes);
+  assert.deepEqual(plain(r.sourceRows.map(row=>row.barcodePage)),[1,2,2,2,3,3,4,4,5,5,6,6]);
+  assert.equal(r.sourceRows[0].code,'000123');assert.equal(r.rows[1][1],'000123');
+  assert.equal(r.rows[1][0],'0000000000017');
+  assert.equal(r.sourceRows[1].description,'Synthetic product 2 continued on synthetic page two');
+  assert.equal(r.sourceRows[1].anchorY,240);assert.equal(r.sourceRows[2].anchorY,330);
+  assert.equal(r.sourceRows[2].description,'Synthetic product 3','continuation must not move onto the next product');
+  for(const [i,row] of r.sourceRows.entries()){
+    assert.equal(row.code,i===0?'000123':`SYN-${String(i+1).padStart(3,'0')}`);
+    if(i!==1)assert.equal(row.description,`Synthetic product ${i+1}`);
+    assert.equal(row.packQuantityRaw,'2');assert.equal(row.packQuantity,2);assert.equal(row.packUnit,'CT');
+    assert.equal(row.quantityRaw,String(i+1));assert.equal(row.unit,'PZ');
+    assert.equal(row.priceRaw,i===3?'5,00':'2,50');assert.equal(row.price,i===3?5:2.5);
+    assert.equal(row.netPriceRaw,'2,50');assert.equal(row.netPrice,2.5);
+    assert.equal(row.amountRaw,money((i+1)*2.5));assert.equal(row.vat,null,'summary VAT must not be assigned to products');
+    assert.equal(row.discountRaw,i===2?'0':i===3?'50':null);
+    assert.equal(row.discount,i===2?0:i===3?50:null);
+    assert.equal(row.rawCells[6],row.discountRaw);
+    assert.equal(r.rows[i+1][8],row.discountRaw,'blank printed discounts stay null, explicit zero stays text');
+    assert.equal(row.ambiguousCells,false);assert.deepEqual(plain(row.issues),[]);
+    assert.deepEqual(plain(row.lineAmountCheck),{state:'passed',expected:(i+1)*2.5,deltaCents:0});
+    assert.equal(row.discountPriceCheck.state,i===2||i===3?'passed':'unavailable-blank-discount');
+    assert.equal(Object.hasOwn(row,'blockItems'),false,'public source rows must not expose internal item blocks');
+  }
+  assert.deepEqual(plain(r.nonGoodsReferences),[
+    {page:1,position:1,text:'DDT n. SYNTHETIC-DELIVERY'},
+    {page:1,position:2,text:'Ordine n. SYNTHETIC-ORDER'},
+  ]);
+  assert.deepEqual(plain(r.pageCoverage),Array.from({length:6},(_,i)=>({page:i+1,rows:2,firstPosition:i*2+3,lastPosition:i*2+4})));
+  assert.equal(r.totalNet,195);assert.equal(r.total,232);assert.equal(r.docTotal,232);
+  assert.equal(r.docNet,null);assert.equal(r.docTax,null);
+  assert.deepEqual(plain(r.printedSummaryRows),[
+    ['汇总字段（原印）','金额','IVA税率','IVA税额'],
+    ['Importo merce',195,null,null],['Spese di trasporto',5,null,null],
+    ['Spese',null,null,null],['Sconto fattura',null,null,null],
+    ['税行1',100,22,22],['税行2',100,10,10],
+    ['Importo totale',232,null,null],['Totale netto',232,null,null],
+  ]);
+  assert.deepEqual(plain(r.summaryChecks),{
+    itemAmounts:{state:'passed',expected:195,deltaCents:0},
+    goodsPlusPrintedShippingOnly:{state:'passed',expected:200,deltaCents:0},
+    taxBasePlusTax:{state:'passed',expected:232,deltaCents:0},
+    payableEqualsTotal:{state:'passed',expected:232,deltaCents:0},
+  });
+  assert.deepEqual(plain(r.summaryWarnings),[]);
+  assert.deepEqual(plain(r.taxRows.map(row=>[row.base,row.vat,row.tax,row.check.state,row.check.deltaCents])),[[100,22,22,'passed',0],[100,10,10,'passed',0]]);
+  assert.ok(r.others.some(row=>row[0]===1&&row[1]==='DDT n. SYNTHETIC-DELIVERY'));
+  assert.ok(r.others.some(row=>row[0]===6&&row[1]==='Importo totale'));
+  ctx.guardCoreFields(r);ctx.guardBarcodeFields(r);
+  assert.equal(r.bad,0);assert.equal(r.guardFlagged,0);assert.equal(r.guardRatio,0);
+  assert.deepEqual(plain(r.guardMiss),{});assert.equal(r.barcodeWarn,0);assert.equal(r.withBarcode,12);
+  assert.ok(r.rows.slice(1).every(row=>row.at(-1)==='✓'));
+  assert.equal(r.rows[1][0],barcodes[0]);assert.equal(r.rows[1][1],'000123');
+
+  // 负例均从完整六页样本单点变更，不以缺页样本代替签名/表头校验。
+  const missingHeader=make();missingHeader[3].items=missingHeader[3].items.filter(i=>!(i.y===100&&i.str==='Sconto %'));
+  assert.equal(ctx.parseSequential131(missingHeader),null,'one missing header on any page rejects supplier layout');
+  const wrongId=make();wrongId.forEach(page=>{page.items.find(i=>i.str==='RE-2600766').str='RE-2600767';});
+  assert.equal(ctx.parseSequential131(wrongId),null,'a complete different invoice must not enter the 131 parser');
+  const mixedId=make();mixedId[2].items.find(i=>i.str==='RE-2600766').str='RE-2600767';
+  assert.equal(ctx.parseSequential131(mixedId),null,'all six invoice IDs must match');
+  const wrongSupplier=make();wrongSupplier[4].items.find(i=>i.str==='03163640216').str='99999999999';
+  assert.equal(ctx.parseSequential131(wrongSupplier),null,'supplier identity must match on every page');
+  const wrongFirstSignature=make();wrongFirstSignature[0].items=wrongFirstSignature[0].items.filter(i=>i.str!=='Alpidee GmbH/Srl');
+  assert.equal(ctx.parseSequential131(wrongFirstSignature),null);
+  const wrongGeometry=make();wrongGeometry[2].items.find(i=>i.str==='Prezzo €').x+=2;
+  assert.equal(ctx.parseSequential131(wrongGeometry),null,'correct header words at wrong coordinates must reject');
+  const wrongPage=make();wrongPage[2].page=4;
+  assert.equal(ctx.parseSequential131(wrongPage),null);
+  const wrongPagination=make();wrongPagination[2].items.find(i=>i.str==='3/6').str='4/6';
+  assert.equal(ctx.parseSequential131(wrongPagination),null);
+  const missingReference=make();missingReference[0].items=missingReference[0].items.filter(i=>!i.str.startsWith('Ordine n.'));
+  assert.equal(ctx.parseSequential131(missingReference),null);
+  const wrongPosition=make();wrongPosition[4].items.find(i=>i.x===45.1&&i.y===180).str='99';
+  assert.equal(ctx.parseSequential131(wrongPosition),null,'product positions must continue sequentially across pages');
+  const missingFooter=make();missingFooter[1].items=missingFooter[1].items.filter(i=>i.y!==760);
+  assert.equal(ctx.parseSequential131(missingFooter),null);
+  const missingTaxCell=make();missingTaxCell[5].items=missingTaxCell[5].items.filter(i=>!(i.y===600&&i.x===460));
+  assert.equal(ctx.parseSequential131(missingTaxCell),null,'both complete final tax rows are required');
+
+  const missingQuantity=make();missingQuantity[3].items=missingQuantity[3].items.filter(i=>!(i.y===180&&i.x===260));
+  const absent=run(missingQuantity), absentRow=absent.sourceRows[6];
+  assert.equal(absent.count,12);assert.equal(absent.bad,1);assert.equal(absentRow.quantityRaw,null);
+  assert.equal(absentRow.quantity,null);assert.equal(absentRow.rawCells[3],null);assert.equal(absent.rows[7][5],null);
+  assert.equal(absentRow.netPrice,2.5);assert.equal(absentRow.amount,17.5,'printed amount stays intact, not used to infer quantity');
+  assert.equal(absentRow.lineAmountCheck.state,'unavailable');assert.match(absent.rows[7].at(-1),/请核对.*行金额无法验算/);
+  ctx.guardCoreFields(absent);ctx.guardBarcodeFields(absent);
+  assert.equal(absent.rows[7][5],null);assert.equal(absent.guardFlagged,1);assert.equal(absent.guardMiss['数量'],1);
+  assert.equal(absent.bad,1);assert.equal(absent.guardRatio,1/12);assert.equal(absent.barcodeWarn,0);
+  assert.match(absent.rows[7].at(-1),/缺数量/);assert.equal(absent.totalNet,195);
+
+  const oneCent=make();
+  for(const y of [662.2,692.2])oneCent[5].items.find(i=>i.y===y&&i.x===520).str='232,01 €';
+  const mismatch=run(oneCent);
+  assert.equal(mismatch.bad,0);assert.equal(mismatch.totalNet,195);
+  assert.equal(mismatch.total,232.01);assert.equal(mismatch.docTotal,232.01);
+  assert.deepEqual(plain(mismatch.summaryWarnings),['taxBasePlusTax: mismatch']);
+  assert.deepEqual(plain(mismatch.summaryChecks.taxBasePlusTax),{state:'mismatch',expected:232,deltaCents:1});
+  assert.equal(mismatch.summaryChecks.payableEqualsTotal.state,'passed');
+  assert.match(mismatch.note,/请核对：taxBasePlusTax: mismatch/);
+  ctx.guardCoreFields(mismatch);ctx.guardBarcodeFields(mismatch);
+  assert.equal(mismatch.bad,0);assert.equal(mismatch.barcodeWarn,0);
+  assert.deepEqual(plain(mismatch.summaryWarnings),['taxBasePlusTax: mismatch'],'generic guards must not erase summary warnings');
+
+  // 只提取结果说明，渲染器桩替代DOM；汇总差1分必须进入可见问题，不能同时显示合计一致。
+  const displayBegin=scriptBody.indexOf('let lastResult = null;');
+  const displayEnd=scriptBody.indexOf('function renderResult()',displayBegin);
+  assert.ok(displayBegin>=0&&displayEnd>displayBegin);
+  let renderCalls=0;
+  const displayCtx=vm.createContext({renderResult:()=>{renderCalls++;}});
+  vm.runInContext(scriptBody.slice(displayBegin,displayEnd),displayCtx);
+  displayCtx.showResult(r,null,'synthetic positive');
+  const cleanDisplay=vm.runInContext('lastResult',displayCtx);
+  assert.equal(cleanDisplay.issues.length,0);
+  assert.ok(cleanDisplay.facts.some(fact=>/和文件上印的合计.*一致/.test(fact)),'clean totals should still show agreement');
+  displayCtx.showResult(mismatch,null,'synthetic one-cent mismatch');
+  const warningDisplay=vm.runInContext('lastResult',displayCtx);
+  for(const warning of mismatch.summaryWarnings)assert.ok(warningDisplay.issues.some(issue=>issue.includes(warning)),'each summary warning must be a visible issue');
+  assert.ok(!warningDisplay.facts.some(fact=>/一致|逐行四舍五入的小误差/.test(fact)),'summary warnings must suppress green total-agreement claims');
+  assert.equal(renderCalls,2);
+  console.log('✓ 131合成六页经parseOrder派发，跨页品名/EAN不串页，原印空白保留，字段/税表/守卫/一分差异及可见提示均覆盖');
+}
+
+// 导出数值清洗不能损坏原印货号、条码或空白折扣。
+{
+  const begin=scriptBody.indexOf('const TEXT_ONLY_TITLES = new Set([');
+  const end=scriptBody.indexOf('function buildWorkbook(',begin);
+  assert.ok(begin>=0&&end>begin);
+  const numericCtx=vm.createContext({location:{protocol:'http:',hostname:'127.0.0.1'}});
+  vm.runInContext(coreSlice,numericCtx);
+  vm.runInContext(scriptBody.slice(begin,end),numericCtx);
+  assert.equal(numericCtx.cleanNumericCell('000123','原印货号'),'000123');
+  assert.equal(numericCtx.cleanNumericCell('0000000000017','条码'),'0000000000017');
+  assert.equal(numericCtx.cleanNumericCell('0000000000017','原文（未归列）'),'0000000000017');
+  assert.equal(numericCtx.cleanNumericCell(null,'折扣(原印)'),null);
+  assert.equal(numericCtx.cleanNumericCell('0','折扣(原印)'),'0');
+  assert.equal(numericCtx.cleanNumericCell('6.25','折扣2(原文)'),'6.25');
+  assert.equal(numericCtx.cleanNumericCell('12,50','金额'),12.5);
+  const numericRows=[['折扣(原文)','折扣2(原文)','金额'],['18 %','6.25','12,50']];
+  numericCtx.normalizeNumericCells(numericRows);
+  assert.equal(numericRows[1][0],'18 %');assert.equal(numericRows[1][1],'6.25');assert.equal(numericRows[1][2],12.5);
+  console.log('✓ 导出保留原印货号及条码前导零，空白/原文折扣不改写，金额仍转数值');
+}
+
+// 生产便携回归；直接拼入test_parsers.text一并运行。
+// 固定单据页脚只移动唯一匹配的汇总伪商品，重复行和不完整签名不得部分删除。
+{
+  const make=no=>{
+    const items=no===163?[
+      {str:'TOT',x:36.572342226,y:483.929979836},{str:'Originale',x:83.763277760,y:483.929979836},
+      {str:'2865.10',x:85.451454241,y:490.559979560},{str:'156',x:324.817957766,y:483.929979836},
+      {str:'49.7',x:362.414518699,y:483.929979836},{str:'1787',x:379.356080493,y:483.929979836}
+    ]:[{str:'1.169,22',x:33.14712,y:626.46},{str:'22',x:82.6,y:626.46},{str:'257,23',x:137.52616,y:626.46},
+      {str:'Iva 22%',x:178.7,y:626.46},{str:'31/10/26',x:292.9,y:626.46},{str:'1.426,45',x:507.32008,y:651.62}];
+    const pages=Array.from({length:4},(_,i)=>({page:i+1,items:i===3?items:[]}));
+    pages[0].items=[{str:no===163?"MAX PRO SOCIETA' A RESPONSABILITA' LIMITATA SEMPLIFICATA Documento : S202609001273":'SUPER MIO MARKET SRL 2026/001898',x:40,y:30}];
+    const header=Array.from({length:no===163?16:14},(_,i)=>i===0?'条码':i===1?'货号':i===2?'品名':i===(no===163?15:13)?'核对':'字段'+i);
+    const good=header.map(()=> '');good[0]='0806891560001';good[1]='000123';good[2]='SYNTHETIC PRODUCT';good[good.length-1]='✓';
+    const footer=header.map(()=> '');footer[footer.length-1]='请核对';
+    if(no===163){footer[2]='TOT Originale 2865.10';footer[3]=156;footer[11]=49.7;footer[12]=1787;}
+    else{footer[1]='1.169,22';footer[2]='22 257,23 Iva 22% 31/10/26';footer[9]=1426.45;footer[12]=257.23;}
+    return {pages,result:{rows:[header,good,footer],count:2,withBarcode:1,bad:1,others:[],checked:false,total:null}};
+  };
+  for(const no of [163,458]){
+    const a=make(no),r=ctx.separateVerifiedSummaryRows(a.pages,a.result);assert.equal(r.count,1);assert.equal(r.rows.length,2);assert.equal(r.rows[1],a.result.rows[1]);assert.equal(r.separatedFooterRows.length,1);assert.ok(r.printedSummaryRows.length);assert.equal(a.result.rows.length,3);
+    const duplicate=make(no);duplicate.result.rows.push(duplicate.result.rows.at(-1).slice());assert.equal(ctx.separateVerifiedSummaryRows(duplicate.pages,duplicate.result),duplicate.result);
+    const missing=make(no);missing.pages[3].items.pop();assert.equal(ctx.separateVerifiedSummaryRows(missing.pages,missing.result),missing.result);
+    const badId=make(no);badId.pages[0].items[0].str='OTHER INVOICE';assert.equal(ctx.separateVerifiedSummaryRows(badId.pages,badId.result),badId.result);
+  }
+  console.log('✓ 两份完整页脚签名只移出唯一伪商品，重复和缺失签名不部分删除，真实货号不变');
+}
+
+// 164号票身份仍可确认时，结构损坏不得落入通用旧解析器。
+{
+  const make=()=>Array.from({length:4},(_,i)=>({page:i+1,items:[
+    {str:'DEYI SRL',x:29,y:65},{str:'Fattura Proforma',x:175,y:39},
+    {str:'Documento : S202609000078',x:479,y:132}
+  ]}));
+  const incomplete=ctx.parseOrder(make());
+  assert.ok(incomplete);assert.equal(incomplete.count,0);assert.equal(incomplete.blocked,true);
+  assert.equal(incomplete.checked,false);assert.equal(incomplete.parseStrategy,'repair-164-fail-closed');
+  const missingPage=make();missingPage.splice(2,1);
+  const missing=ctx.parseOrder(missingPage);
+  assert.ok(missing);assert.equal(missing.count,0);assert.equal(missing.blocked,true);
+  assert.equal(missing.parseStrategy,'repair-164-fail-closed');
+  const malformedPage=make();malformedPage[2]={page:3};
+  const malformed=ctx.parseOrder(malformedPage);
+  assert.ok(malformed);assert.equal(malformed.count,0);assert.equal(malformed.blocked,true);
+  assert.equal(malformed.parseStrategy,'repair-164-fail-closed');
+  const unrelated=make();for(const page of unrelated)page.items[2].str='Documento : S202609000079';
+  assert.equal(ctx.parseRepair164FailClosed(unrelated),null);
+  console.log('✓ 164身份匹配但表头不完整或缺页时整单阻断，不回退旧解析');
+}
+
+// 190原表头截断时不猜列；原文覆盖不符时必须显式整单阻断，不能静默少16行。
+{
+  const expected=[16,14,16,14,16,14,8];
+  const make=()=>expected.map((n,pi)=>({page:pi+1,items:[
+    ...(pi===0?[{str:'DEYI SRL Documento : S202610001726 Fattura Proforma',x:20,y:30}]:[]),
+    ...Array.from({length:n},(_,i)=>({str:String(1000000000000+pi*100+i),x:70,y:160+i*18})),
+    {str:'TOT Originale 原印汇总',x:36,y:700}
+  ]}));
+  const pages=make(),r=ctx.parseOrder(pages);assert.equal(r.count,98);assert.equal(r.blocked,true);assert.equal(r.checked,false);assert.equal(r.total,null);assert.equal(r.coverage.complete,true);assert.ok(r.others.some(row=>row[1].includes('TOT Originale')));
+  const shifted=make();shifted[4].items.forEach(i=>i.x+=25);const s=ctx.parseOrder(shifted);assert.equal(s.count,98);assert.deepEqual(Array.from(s.sourceAnchors,a=>a.barcode),Array.from(r.sourceAnchors,a=>a.barcode));
+  const missing=make();missing[4].items=missing[4].items.filter(i=>!/^\d{13,14}$/.test(i.str));const m=ctx.parseOrder(missing);assert.equal(m.count,0);assert.equal(m.blocked,true);assert.equal(m.coverage.complete,false);assert.equal(m.rows.length,1);assert.ok(m.others.length);assert.ok(m.summaryWarnings.length);
+  const extra=make();extra[4].items.push({str:'1234567890123',x:70,y:720});const e=ctx.parseOrder(extra);assert.equal(e.count,0);assert.equal(e.coverage.complete,false);assert.equal(e.blocked,true);
+  const other=make();other[0].items[0].str='DEYI SRL Documento : S202610001727 Fattura Proforma';assert.equal(ctx.parse190FailClosed(other),null);
+  console.log('✓ 190偏移后保留98条原文锚点，缺失或新增锚点显式阻断，不回退猜数量/价格/IVA');
+}
+
+// 172号Max Shopping按完整原印表头归列，缺价/金额留空，结构不完整时整票阻断。
+{
+  const expected=[21,20,25,15];
+  const headers=[
+    ['Codice/Col.',32.80,301.20],['Codice EAN',83.00,301.80],['Lotto n.',137.80,301.20],
+    ['Descrizione merce o servizio',220.20,301.20],['U.M. Quantità',362.00,301.20],
+    ['Prezzo',427.20,301.20],['Sconti %',472.20,301.20],['Importo',522.50,301.20],['C.I.',563.00,301.20]
+  ];
+  const make=()=>{
+    let sequence=0;
+    return expected.map((count,pageIndex)=>{
+      const items=[];
+      const add=(str,x,y)=>items.push({str:String(str),x,y,w:String(str).length*5,h:6});
+      add('MAX SHOPPING ARONA SRL',27.50,166.20);
+      add('11121',543.70,239.10);
+      add('18/09/2026',511.80,253.40);
+      add(String(pageIndex+1),390.10,253.10);
+      for(const [text,x,y] of headers)add(text,x,y);
+      for(let rowIndex=0;rowIndex<count;rowIndex++,sequence++){
+        const y=311.20+rowIndex*10;
+        const code=sequence===0?'0000001':'SYN'+String(sequence+1).padStart(3,'0');
+        add(code,32.80,y);
+        add(String(sequence%10+1).padStart(2,'0'),65.00,y);
+        add(String(sequence+1).padStart(13,'0'),83.00,y);
+        add('LOT'+String(sequence+1).padStart(3,'0'),137.80,y);
+        add('Synthetic item '+(sequence+1),220.20,y);
+        add('PZ',362.00,y);
+        add('1',390.00,y);
+        add('10%',472.20,y);
+        add('220',565.00,y);
+        if(sequence>=19){
+          const price=sequence===80?'18,08':'17,92';
+          add(price,435.00,y);
+          add(price,530.00,y);
+        }
+      }
+      return {page:pageIndex+1,items};
+    });
+  };
+  const addFooter=pages=>{
+    const page=pages[3];
+    const add=(str,x,y)=>page.items.push({str,x,y,w:String(str).length*5,h:6});
+    add('Totale',25.25,688.3112);add('1.111,20',77.70,688.10);
+    add('I.V.A.',308.75,688.3112);add('244,46',369.10,688.10);
+    add('Totale documento Eur',403.26,691.31);add('1.355,66',535.60,692.20);
+    add('Cod. I.V.A.',292.25,727.31);add('% I.V.A.',419.00,727.31);
+    add('220',310.30,737.20);add('22,00',420.60,737.20);
+  };
+  const pages=make();addFooter(pages);
+  const result=ctx.parseOrder(pages);
+  assert.ok(result);assert.equal(result.parseStrategy,'repair-172-max-shopping-printed-columns');
+  assert.equal(result.count,81);assert.equal(result.withBarcode,81);assert.equal(result.bad,19);
+  assert.deepEqual(Array.from([1,2,3,4],page=>result.rawRows.filter(row=>row.page===page).length),expected);
+  assert.equal(result.rawRows[0].code,'0000001');assert.equal(result.rawRows[0].barcode,'0000000000001');
+  assert.equal(result.rawRows[0].color,'01');assert.equal(result.rawRows[0].lot,'LOT001');
+  assert.equal(result.rawRows.filter(row=>row.unitPrice===null).length,19);
+  assert.equal(result.rawRows.filter(row=>row.amount===null).length,19);
+  assert.equal(result.amountReadSum,1111.20);assert.equal(result.total,null);assert.equal(result.totalNet,null);
+  assert.equal(result.docNet,1111.20);assert.equal(result.docTax,244.46);assert.equal(result.docTotal,1355.66);
+  assert.equal(result.printedTotals.taxCode,'220');assert.equal(result.printedTotals.taxRate,22);
+  const incomplete=ctx.parseRepair172FailClosed(pages.slice(1));
+  assert.equal(incomplete.count,0);assert.equal(incomplete.blocked,true);
+  const missingPage=pages.slice();missingPage.splice(2,1);
+  const missing=ctx.parseOrder(missingPage);assert.equal(missing.count,0);assert.equal(missing.blocked,true);
+  const missingRow=structuredClone(pages);const anchor=missingRow[1].items.find(item=>item.x>=20&&item.x<60&&item.y>310&&item.y<610);
+  missingRow[1].items=missingRow[1].items.filter(item=>Math.abs(item.y-anchor.y)>2);
+  const rowBlocked=ctx.parseOrder(missingRow);assert.equal(rowBlocked.count,0);assert.equal(rowBlocked.blocked,true);
+  const missingHeader=structuredClone(pages);missingHeader[3].items=missingHeader[3].items.filter(item=>item.str!=='Codice EAN');
+  const headerBlocked=ctx.parseOrder(missingHeader);assert.equal(headerBlocked.count,0);assert.equal(headerBlocked.blocked,true);
+  const other=structuredClone(pages);
+  for(const page of other)for(const item of page.items){
+    if(item.str==='MAX SHOPPING ARONA SRL')item.str='OTHER SUPPLIER SRL';
+    if(item.str==='11121')item.str='99999';
+    if(item.str==='18/09/2026')item.str='19/09/2026';
+  }
+  assert.equal(ctx.parseRepair172FailClosed(other),null);
+  console.log('✓ 172完整表头/坐标门控、81行合成票、缺价留空及删页删行整票阻断');
+}
+
+// FAG 074 的金额按折后单位价取分后乘数量。半分边界不放宽到整行容差。
+{
+  const pages = [{ page: 1, items: [] }, { page: 2, items: [] }];
+  const profiles = [
+    [49.077242, 222.280360, 378.433582, 404.601546, 446.660141, 481.089827, 515.613264, 547.957012],
+    [49.792086, 215.085047, 363.656235, 392.261706, 437.390607, 474.902328, 512.156229, 546.867165],
+  ];
+  const add = (pageIndex, y, entries) => {
+    for (const [str, x] of entries) {
+      pages[pageIndex].items.push({ str, x, y, w: Math.max(10, String(str).length * 4), h: 8 });
+    }
+  };
+
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+    const profile = profiles[pageIndex];
+    add(pageIndex, 20, [
+      ['FAG S.R.L.', 80], ['FATTURA', 150], ['Numero di Fattura: 99001', 220],
+      ['Pagina: ' + String(pageIndex + 1) + '/2', 350], ['04519670980', 450],
+    ]);
+    add(pageIndex, 100, [
+      ['Codice Barra', profile[0]], ['Descrizione', profile[1]], ['QNT', profile[2]],
+      ['Prezzo', profile[3]], ['SCT', profile[4]], ['SCT 2', profile[5]],
+      ['P.IMP', profile[6]], ['IVA', profile[7]],
+    ]);
+
+    const printedAmount = pageIndex === 0 ? '1,30' : '1,31';
+    const quantityX = pageIndex === 0 ? 375 : 370;
+    const priceX = pageIndex === 0 ? 410 : 400;
+    const discountX = pageIndex === 0 ? 445 : 440;
+    const amountX = pageIndex === 0 ? 520 : 515;
+    const vatX = pageIndex === 0 ? 555 : 550;
+    add(pageIndex, 120, [
+      [pageIndex === 0 ? 'FA001' : 'FA002', 60], ['TEST ITEM', 160],
+      ['5', quantityX], ['0,29', priceX], ['10%', discountX],
+      [printedAmount, amountX], ['22', vatX],
+    ]);
+    add(pageIndex, 170, [['TOT IMP (€)', 82], ['Imposta (€)', 242], ['TOT', 400], ['5', 360]]);
+    add(pageIndex, 182, [[printedAmount, 90], ['0,29', 250]]);
+    add(pageIndex, 189, [['TOT (€)', 500], [pageIndex === 0 ? '1,59' : '1,60', 510]]);
+  }
+
+  const result = ctx.parseOrder(pages);
+  assert.ok(result);
+  assert.equal(result.count, 2);
+  assert.equal(result.bad, 1);
+  assert.equal(result.rows[1][8], 1.3);
+  assert.equal(result.rows[1][9], '✓');
+  assert.equal(result.rows[2][8], 1.31);
+  assert.match(result.rows[2][9], /折扣后单价先四舍五入到分再乘数量的结果/);
+  assert.equal(result.sourceRows.length, 2);
+  assert.equal(result.sourceDiscrepancies.length, 1);
+  assert.equal(result.sourceRows[0].exactFinalCentAmount, 1.3);
+  assert.equal(result.sourceRows[1].exactFinalCentAmount, 1.3);
+  console.log('✓ FAG 074 先核对折后单位价取分结果，并保留真实一分钱差异');
 }
