@@ -1275,7 +1275,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
     log("=" * 60)
     log("本机识别程序已启动：" + url)
     log("在浏览器里打开上面的地址（或本文件夹里的 pdf转excel.html），把 PDF 丢进去就行。")
-    log("要停止：双击本文件夹里的 停止.vbs。")
+    log("要停止：关闭启动.bat窗口；隐藏模式请双击本文件夹里的 停止.vbs。")
     log("=" * 60)
     if open_browser:
         try:
@@ -1405,3 +1405,4 @@ def main(argv):
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+
