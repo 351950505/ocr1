@@ -13316,6 +13316,253 @@ function separateVerifiedSummaryRows(pages, result) {
 }
 
 // 190号：原印表头/金额截断时禁止回到已知错列；只保留原文供核对，不声称数值已修好。
+function parseDeyiProforma(pages) {
+  if (!Array.isArray(pages) || pages.length !== 7) return null;
+  const clean = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+  const normalize = value => clean(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9€]/g, '');
+  const allText = pages.flatMap(page => Array.isArray(page?.items) ? page.items : [])
+    .map(item => clean(item?.str)).join(' ');
+  if (!allText.includes('DEYI SRL') ||
+      !/Documento\s*:\s*S202610001726\b/.test(allText) ||
+      !allText.includes('Fattura Proforma')) return null;
+  if (pages.some((page, index) => page?.page !== index + 1 || !Array.isArray(page.items) ||
+      page.items.some(item => !item || typeof item.str !== 'string' ||
+        !Number.isFinite(item.x) || !Number.isFinite(item.y) || !Number.isFinite(item.w) ||
+        !Number.isFinite(item.h)))) return null;
+
+  const expectedRows = [16, 14, 16, 14, 16, 14, 8];
+  const headerPages = [];
+  const pagePlans = [];
+  const usedItems = new Set();
+  let activeColumns = null;
+  let clippedAmountHeader = false;
+  const findHeaderSpan = (items, label, predicate = () => true) => {
+    const sorted = items.slice().sort((a, b) => a.x - b.x);
+    const target = normalize(label);
+    for (let start = 0; start < sorted.length; start++) {
+      if (!predicate(sorted[start])) continue;
+      let text = '';
+      let endX = sorted[start].x + sorted[start].w;
+      for (let end = start; end < Math.min(sorted.length, start + 4); end++) {
+        const item = sorted[end];
+        if (end > start && item.x - endX > Math.max(12, item.h * 2)) break;
+        text = clean(text + ' ' + item.str);
+        endX = Math.max(endX, item.x + item.w);
+        if (normalize(text) === target) return { x0: sorted[start].x, x1: endX };
+        if (normalize(text).length >= target.length) break;
+      }
+    }
+    return null;
+  };
+  const columnFromHeader = (headerItems, label, predicate) => {
+    const span = findHeaderSpan(headerItems, label, predicate);
+    return span ? (span.x0 + span.x1) / 2 : null;
+  };
+  const headerLabels = [
+    ['code', 'ART'], ['barcode', 'Codice Barra'], ['chineseDescription', 'Descrizione'],
+    ['description', 'Local Descrizione'], ['pack', 'Mezzo'], ['pq', 'PQ'], ['ct', 'CT'],
+    ['box', 'Scatola'], ['price', 'Prezzo'], ['discount1', 'SCT'], ['discount2', 'SCT 2'],
+    ['discount3', 'SCT 3'], ['discountedPrice', 'DSCT'], ['vat', 'IVA'], ['grossPrice', 'IVATO'],
+  ];
+  const roundCents = value => Math.round((value + Number.EPSILON) * 100) / 100;
+  const parseNumber = value => {
+    const text = clean(value).replace(/%/g, '').replace(/\s/g, '');
+    if (!/^-?\d+(?:[.,]\d+)?$/.test(text)) return null;
+    const number = Number(text.replace(',', '.'));
+    return Number.isFinite(number) ? number : null;
+  };
+  const columnKeys = ['code', 'barcode', 'chineseDescription', 'description', 'pack', 'pq', 'ct', 'box',
+    'quantity', 'price', 'discount1', 'discount2', 'discount3', 'discountedPrice', 'vat', 'grossPrice'];
+  const plannedPages = [];
+
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+    const page = pages[pageIndex];
+    const groups = groupRows(page.items).map(row => ({
+      ...row, items: row.items.slice().sort((a, b) => a.x - b.x),
+    }));
+    const candidates = groups.filter(row => {
+      const headerItems = row.items;
+      return headerLabels.every(([, label]) => findHeaderSpan(headerItems, label)) &&
+        findHeaderSpan(headerItems, 'QNT', item => item.x > 400);
+    });
+
+    if (candidates.length) {
+      if (candidates.length !== 1 || ![0, 2, 4, 6].includes(pageIndex)) return null;
+      const headerItems = candidates[0].items;
+      const columns = {};
+      for (const [key, label] of headerLabels) columns[key] = columnFromHeader(headerItems, label);
+      columns.quantity = columnFromHeader(headerItems, 'QNT', item => item.x > 400);
+      const ordered = columnKeys.map(key => columns[key]);
+      if (ordered.some(value => !Number.isFinite(value)) ||
+          ordered.some((value, index) => index && value <= ordered[index - 1])) return null;
+      activeColumns = columns;
+      headerPages.push(pageIndex);
+      for (const item of headerItems) usedItems.add(item);
+      const grossHeader = findHeaderSpan(headerItems, 'IVATO');
+      clippedAmountHeader ||= headerItems.some(item => item.x >= grossHeader.x1 &&
+        /^[iI]{1,2}$/.test(clean(item.str)));
+    } else if (![1, 3, 5].includes(pageIndex) || !activeColumns) {
+      return null;
+    }
+
+    pagePlans.push({ page, groups, columns: activeColumns });
+  }
+  if (headerPages.join(',') !== '0,2,4,6') return null;
+
+  const rows = [];
+  const sourceRows = [];
+  const rowCounts = [];
+  let clippedGrossRows = 0;
+  let amountFragments = 0;
+  for (const plan of pagePlans) {
+    const { page, columns } = plan;
+    const anchors = page.items.filter(item => /^\d{13,14}$/.test(clean(item.str)) &&
+      Math.abs(item.x + item.w / 2 - columns.barcode) <= 30);
+    rowCounts.push(anchors.length);
+    if (anchors.length !== expectedRows[page.page - 1]) return null;
+    const anchorGroups = new Set();
+    for (const anchor of anchors) {
+      const group = plan.groups.find(row => row.items.includes(anchor));
+      if (!group || anchorGroups.has(group)) return null;
+      anchorGroups.add(group);
+      for (const item of group.items) usedItems.add(item);
+      const fieldItems = Object.fromEntries(columnKeys.map(key => [key, []]));
+      const clippedItems = [];
+      const centers = columnKeys.map(key => [key, columns[key]]);
+      for (const item of group.items) {
+        const value = clean(item.str);
+        if (!value) continue;
+        const center = item.x + item.w / 2;
+        if (center > columns.grossPrice + 10 && /^\d+(?:[.,]\d+)?$/.test(value)) {
+          clippedItems.push(item);
+          continue;
+        }
+        const nearest = centers.reduce((best, current) =>
+          Math.abs(center - current[1]) < Math.abs(center - best[1]) ? current : best);
+        fieldItems[nearest[0]].push(item);
+      }
+      const cellText = (key, numeric = false) => {
+        const items = fieldItems[key].slice().sort((a, b) => a.x - b.x);
+        const text = toCells({ items }, 1.5).map(cell => cell.text).join(numeric ? '' : ' ');
+        return numeric ? text.replace(/\s/g, '') : clean(text);
+      };
+      const fieldNumber = key => parseNumber(cellText(key, true));
+      const code = cellText('code');
+      const barcode = clean(anchor.str);
+      const chineseDescription = cellText('chineseDescription');
+      const description = cellText('description');
+      const quantity = fieldNumber('quantity');
+      const price = fieldNumber('price');
+      const discounts = ['discount1', 'discount2', 'discount3'].map(fieldNumber);
+      const discountedPrice = fieldNumber('discountedPrice');
+      const vat = fieldNumber('vat');
+      const printedGrossText = cellText('grossPrice', true);
+      const printedGross = parseNumber(printedGrossText);
+      const packaging = ['pack', 'pq', 'ct', 'box'].map(key => {
+        const text = cellText(key, true);
+        return parseNumber(text) ?? text;
+      });
+      if (!code || !barcode || !chineseDescription || !description || quantity === null || quantity <= 0 ||
+          price === null || price < 0 || discounts.some(value => value === null || value < 0 || value > 100) ||
+          discountedPrice === null || vat === null || vat < 0 || printedGross === null) return null;
+
+      const expectedDiscounted = roundCents(price * discounts.reduce((factor, value) => factor * (1 - value / 100), 1));
+      if (Math.abs(expectedDiscounted - discountedPrice) > 0.011) return null;
+      const calculatedGross = roundCents(discountedPrice * (1 + vat / 100));
+      const fullGrossText = calculatedGross.toFixed(2);
+      const clippedGross = Math.abs(calculatedGross - printedGross) > 0.011 &&
+        fullGrossText.startsWith(printedGrossText) && printedGrossText.length < fullGrossText.length;
+      if (Math.abs(calculatedGross - printedGross) > 0.011 && !clippedGross) return null;
+      if (clippedGross) clippedGrossRows++;
+      const calculatedAmount = roundCents(quantity * discountedPrice);
+      const amountFragment = clippedItems.map(item => clean(item.str)).join('');
+      if (amountFragment) amountFragments++;
+      const warning = clippedGross
+        ? '请核对（含税单价原印值“' + printedGrossText + '”被裁切，按DSCT与IVA计算为' + fullGrossText + '）'
+        : '✓';
+      rows.push([barcode, code, description, chineseDescription, ...packaging, quantity, price,
+        ...discounts, discountedPrice, vat, printedGrossText, calculatedGross, calculatedAmount, amountFragment, warning]);
+      sourceRows.push({ page: page.page, y: group.y, barcode, code, printedAmountFragment: amountFragment,
+        amountSource: 'quantity × discounted unit price', grossPriceClipped: clippedGross });
+    }
+  }
+
+  const lastPage = pages.at(-1);
+  const footerRows = groupRows(lastPage.items).filter(row => row.y >= 640);
+  const footerLabel = (label, minY = 660) => {
+    const target = normalize(label);
+    const matches = footerRows.flatMap(row => row.items).filter(item => item.y >= minY && normalize(item.str) === target);
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const labels = {
+    net: footerLabel('TOT IMP (€)'), rate: footerLabel('IVA(%)'),
+    tax: footerLabel('Imposta (€)'), total: footerLabel('TOT (€)'),
+  };
+  if (Object.values(labels).some(label => !label)) return null;
+  const footerNumberItem = label => {
+    const next = Object.values(labels).filter(item => item.x > label.x).sort((a, b) => a.x - b.x)[0];
+    const candidates = lastPage.items.filter(item => item.y > label.y && item.y <= label.y + 18 &&
+      item.x >= label.x && (!next || item.x < next.x) && parseNumber(item.str) !== null);
+    return candidates.length === 1 ? candidates[0] : null;
+  };
+  const footerItems = Object.fromEntries(Object.entries(labels).map(([key, label]) => [key, footerNumberItem(label)]));
+  const docNet = parseNumber(footerItems.net?.str);
+  const taxRate = parseNumber(footerItems.rate?.str);
+  const docTax = parseNumber(footerItems.tax?.str);
+  const docTotal = parseNumber(footerItems.total?.str);
+  if ([docNet, taxRate, docTax, docTotal].some(value => value === null)) return null;
+  const totalNet = roundCents(rows.reduce((sum, row) => sum + row[17], 0));
+  if (rowCounts.some((count, index) => count !== expectedRows[index]) ||
+      Math.abs(totalNet - docNet) > 0.011 ||
+      Math.abs(roundCents(docNet * taxRate / 100) - docTax) > 0.011 ||
+      Math.abs(roundCents(docNet + docTax) - docTotal) > 0.011) return null;
+
+  const originalLabel = footerRows.flatMap(row => row.items).find(item => normalize(item.str) === 'originale');
+  const originalValue = originalLabel && lastPage.items.find(item => item.x >= originalLabel.x - 3 &&
+    item.y > originalLabel.y && item.y <= originalLabel.y + 12 && parseNumber(item.str) !== null);
+  const paymentLabel = footerRows.flatMap(row => row.items).find(item => normalize(item.str) === 'pagamento');
+  const payment = paymentLabel && lastPage.items.find(item => item.x >= paymentLabel.x &&
+    item.y > paymentLabel.y && item.y <= paymentLabel.y + 18 && /[A-Za-z]/.test(item.str));
+  for (const item of [...Object.values(labels), ...Object.values(footerItems), originalLabel, originalValue, paymentLabel, payment]) {
+    if (item) usedItems.add(item);
+  }
+  const others = pagePlans.flatMap(plan => plan.groups.flatMap(group => {
+    const remaining = group.items.filter(item => !usedItems.has(item) && clean(item.str));
+    if (!remaining.length) return [];
+    const text = clean(toCells({ items: remaining.slice() }, 1.5).map(cell => cell.text).join(' '));
+    return text ? [[plan.page.page, text]] : [];
+  }));
+  const summaryWarnings = [
+    clippedAmountHeader || amountFragments
+      ? '原票最右侧金额列只显示截断的表头/尾数字，未作为原印金额读取；明细金额按数量×DSCT计算。'
+      : '原票没有完整的商品金额列；明细金额按数量×DSCT计算。',
+    ...(clippedGrossRows ? [clippedGrossRows + ' 行含税单价原印值被裁切，计算值已单独列出。'] : []),
+  ];
+  return {
+    rows: [[
+      '条码', '货号', '品名', '中文描述', 'Mezzo QNT', 'PQ', 'CT', 'Scatola', '数量', '单价',
+      '折扣1', '折扣2', '折扣3', '折后单价', 'IVA', '含税单价', '含税单价(计算)',
+      '金额(未税/计算)', '原印金额片段(裁切)', '核对',
+    ], ...rows],
+    others, sourceRows, count: rows.length, withBarcode: rows.length, bad: clippedGrossRows, checked: true,
+    total: totalNet, totalNet, docNet, docTax, docTotal, taxRate,
+    originalTotal: originalValue ? parseNumber(originalValue.str) : null,
+    payment: payment ? clean(payment.str) : '',
+    separatePrintedTotals: true, quantityTotalTitles: ['数量'], amountTotalTitles: ['金额(未税/计算)'],
+    printedSummaryRows: [
+      ...(originalValue ? [['划线原始金额', parseNumber(originalValue.str)]] : []),
+      ['未税金额', docNet], ['IVA(%)', taxRate], ['税额', docTax], ['含税总额', docTotal],
+      ...(payment ? [['支付方式', clean(payment.str)]] : []),
+    ],
+    summaryWarnings, parseStrategy: 'supplier-template', parser: 'deyi-proforma-coordinate-columns',
+    headerAudit: { scannedPages: pages.length, recognizedPages: headerPages.length,
+      strategy: 'supplier-template', fallbackReasons: [], rowCounts, clippedAmountHeader, amountFragments,
+      clippedGrossRows },
+    note: '按原印列标题与坐标带读取。折扣以纯数字保留。未税商品金额按数量×折后单价计算，并与票面TOT IMP核对；含税单价尾部和最右侧金额列被裁切时，原印片段与计算值分开显示。',
+  };
+}
+
 function parse190FailClosed(pages) {
   if (!Array.isArray(pages) || !pages.length) return null;
   const clean = s => String(s == null ? '' : s).replace(/\s+/g,' ').trim();
@@ -13676,6 +13923,8 @@ function parseOrder(pages) {
   if (repaired172) return adaptInvoiceResult(repaired172, pages);
   const repaired164 = parseRepair164FailClosed(pages);
   if (repaired164) return adaptInvoiceResult(repaired164, pages);
+  const deyiProforma = parseDeyiProforma(pages);
+  if (deyiProforma) return adaptInvoiceResult(deyiProforma, pages);
   const columnScan = scanPrintedColumns(pages);
   let result = parseOrderByExistingLayouts(pages, columnScan);
   if (!result) return null;
@@ -13982,7 +14231,8 @@ function parseBoundedPrintedInvoice(pages, scan) {
       if (!code && !barcodeRaw) { if(text)others.push([page.page,text]);last=null;continue; }
       const q = value('quantity').match(/^(-?\d+(?:[.,]\d+)?)\s*([A-Za-z]{1,4})?$/);
       const qty = q ? number(q[1]) : null, unit = value('unit') || q?.[2] || '';
-      const price = number(value('price')), net = number(value('netPrice')), amount = number(value('amount')), vat = number(value('vat'));
+      const priceText = value('price'), netText = value('netPrice');
+      const price = number(priceText), net = number(netText), amount = number(value('amount')), vat = number(value('vat'));
       const discounts = values('discount'), issues = [];
       const splitDiscount = discountLeft.length > 0 && discountRight.length > 0;
       const discountPrimary = splitDiscount ? discountLeft.join(' ') : discounts.join(' | ');
@@ -13994,7 +14244,7 @@ function parseBoundedPrintedInvoice(pages, scan) {
       if (vat===null) issues.push('缺IVA');
       if (columns.some(c=>c.key==='barcode') && !barcode) issues.push('缺条码');
       if (outside.length) { issues.push('存在列外原文'); others.push([page.page,'商品行列外原文：'+outside.join(' ')]); }
-      let expected = null;
+      let expected = null, discountFactor = 1;
       if (qty!==null && price!==null && amount!==null) {
         if (profile.id==='sales-net') {
           // SCONTO 中第二个数没有百分号，保留原文；不把它猜成第二层百分比。
@@ -14003,10 +14253,18 @@ function parseBoundedPrintedInvoice(pages, scan) {
           if (net!==null) expected=qty*net;
           else issues.push('缺含税单价');
         } else if (discounts.every(s=>!s || /^-?\d+(?:[.,]\d+)?%?$/.test(s.replace(/\s/g,'')))) {
-          expected=qty*price*discounts.reduce((p,s)=>p*(1-(s?number(s):0)/100),1);
+          discountFactor=discounts.reduce((p,s)=>p*(1-(s?number(s):0)/100),1);
+          expected=qty*price*discountFactor;
         } else issues.push('折扣原文需核对');
       }
-      if (expected!==null && Math.abs(Math.round(expected*100)/100-amount)>.011) issues.push(`按原印单价应为${expected.toFixed(2)}`);
+      if (expected!==null) {
+        // 原印单价可能已按显示位数四舍五入，行金额仍可能按更高精度单价计算。
+        const checkedPriceText = profile.id==='gross-no-discount' ? netText : priceText;
+        const priceDecimals = Math.max(2, (String(checkedPriceText).match(/[.,](\d+)$/) || [,''])[1].length);
+        const halfUnit = 0.5 * 10 ** -priceDecimals;
+        const roundingTolerance = Math.max(0.011, 0.005 + Math.abs(qty * discountFactor) * halfUnit);
+        if (Math.abs(expected-amount) > roundingTolerance + 1e-9) issues.push(`按原印单价应为${expected.toFixed(2)}`);
+      }
       const val=n=>n===null?'':n;
       last=[barcode,code,desc,unit,val(qty),val(price),discountPrimary,...(profile.id==='sales-net'?[discountSecondary]:[]),val(net),val(amount),val(vat),value('date'),marker,issues.length?'请核对（'+issues.join('；')+'）':profile.id==='sales-net'?'未验算（SCONTO单位未完整印明）':'✓'];
       rows.push(last);lastY=row.y;

@@ -96,6 +96,33 @@ vm.runInContext(coreSlice, ctx);
   console.log('✓ SDI跨页明细保留原印货号、拒绝缺字段和错误供应商');
 }
 
+// 204号本机坐标缓存验证显示单价的精度容差；故意放大一项金额后仍应报警。
+{
+  const fixturePath = process.env.PDF_TEST_UM_NET_204_FIXTURE;
+  if (fixturePath) {
+    const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    const pages = Array.isArray(fixture) ? fixture : fixture.pages;
+    const result = ctx.parseOrder(pages);
+    assert.ok(result, '204 should return a result');
+    assert.equal(result.parser, 'ean-order');
+    assert.equal(result.count, 99);
+    assert.equal(result.withBarcode, 96);
+    assert.equal(result.bad, 3, 'the three entries without an EAN on the source invoice stay flagged');
+    const reviewIndex = result.rows[0].indexOf('核对');
+    const reviewRows = result.rows.slice(1).filter(row => String(row[reviewIndex]).startsWith('请核对'));
+    assert.equal(reviewRows.length, 3);
+    assert.ok(reviewRows.every(row => String(row[reviewIndex]).includes('缺条码')));
+    assert.equal(result.total, 2581.19);
+
+    const wrongAmount = JSON.parse(JSON.stringify(pages));
+    const printedAmount = wrongAmount.flatMap(page => page.items).find(item => String(item.str).trim() === '35,69');
+    assert.ok(printedAmount, '204 fixture should contain the selected printed line amount');
+    printedAmount.str = '45,69';
+    assert.ok(ctx.parseOrder(wrongAmount).bad > 0, 'a real line amount error must stay flagged');
+    console.log('✓ 204行金额按原印单价精度容差核验，真实金额错读仍报警');
+  }
+}
+
 // FATE ONE 的表格分三页输出，商品码位于序号行后的 Cod.valore 行。
 {
   const pages = [{ page: 1, items: [] }, { page: 2, items: [] }, { page: 3, items: [] }];
@@ -1796,4 +1823,62 @@ const sample = (rows) => [{ page: 1, items: rows.flatMap(([y, cells]) => cells.m
   assert.equal(result.sourceRows[0].exactFinalCentAmount, 1.3);
   assert.equal(result.sourceRows[1].exactFinalCentAmount, 1.3);
   console.log('✓ FAG 074 先核对折后单位价取分结果，并保留真实一分钱差异');
+}
+
+// 190 号本机坐标缓存可选回归。原 PDF 缓存只留在本机，不进入仓库。
+{
+  const fixturePath = process.env.PDF_TEST_DEYI_190_FIXTURE;
+  if (fixturePath) {
+    const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    const pages = Array.isArray(fixture) ? fixture : fixture.pages;
+    const result = ctx.parseOrder(pages);
+    assert.ok(result, 'DEYI 190 should return a result');
+    assert.equal(result.parser, 'deyi-proforma-coordinate-columns');
+    assert.equal(result.count, 98);
+    assert.equal(result.withBarcode, 98);
+    assert.equal(result.rows.length, 99);
+    assert.equal(result.headerAudit.recognizedPages, 4);
+    assert.deepEqual(Array.from(result.headerAudit.rowCounts), [16, 14, 16, 14, 16, 14, 8]);
+    assert.equal(result.docNet, 1506.63);
+    assert.equal(result.docTax, 331.46);
+    assert.equal(result.docTotal, 1838.09);
+    assert.equal(result.totalNet, 1506.63);
+    assert.ok(result.others.some(row => row[1].includes('S202610001726')));
+    assert.ok(result.others.some(row => row[1].includes('TOT') && row[1].includes('2427')));
+    const header = result.rows[0];
+    const index = name => header.indexOf(name);
+    const products = result.rows.slice(1);
+    assert.ok(products.every(row => typeof row[index('折扣1')] === 'number'));
+    assert.ok(products.every(row => typeof row[index('折扣2')] === 'number'));
+    assert.ok(products.every(row => typeof row[index('折扣3')] === 'number'));
+    assert.ok(products.every(row => typeof row[index('金额(未税/计算)')] === 'number'));
+    for (const title of ['Mezzo QNT', 'PQ', 'CT', 'Scatola', '数量', '单价', '折后单价', 'IVA', '含税单价(计算)']) {
+      assert.ok(products.every(row => typeof row[index(title)] === 'number'), title + ' should be numeric on every product row');
+    }
+    assert.ok(products.every(row => row[index('条码')] && row[index('货号')] && row[index('品名')] && row[index('中文描述')]));
+    const exportedRows = ctx.appendTotalsRow(result);
+    assert.equal(exportedRows.at(-1)[index('金额(未税/计算)')], 1506.63);
+    const clippedRows = products.filter(row => String(row[index('核对')]).startsWith('请核对'));
+    assert.equal(clippedRows.length, 2);
+    assert.ok(result.summaryWarnings.some(warning => warning.includes('裁切')));
+    ctx.guardCoreFields(result);
+    ctx.guardBarcodeFields(result);
+    assert.equal(result.withBarcode, 98);
+    assert.equal(result.bad, 2);
+
+    const shifted = JSON.parse(JSON.stringify(pages));
+    shifted[4].items.forEach(item => { item.x += 25; });
+    const shiftedResult = ctx.parseOrder(shifted);
+    assert.equal(shiftedResult.blocked, true);
+    assert.equal(shiftedResult.checked, false);
+    assert.equal(shiftedResult.count, 98);
+
+    const missingBarcode = JSON.parse(JSON.stringify(pages));
+    const barcodeItem = missingBarcode[4].items.find(item => /^\d{13,14}$/.test(String(item.str).trim()));
+    missingBarcode[4].items = missingBarcode[4].items.filter(item => item !== barcodeItem);
+    const incomplete = ctx.parseOrder(missingBarcode);
+    assert.equal(incomplete.blocked, true);
+    assert.equal(incomplete.count, 0);
+    console.log('✓ DEYI 190 98行坐标列、折扣、金额闭合及裁切提示通过');
+  }
 }
