@@ -32,7 +32,9 @@ TESSDATA = os.path.join(HERE, "tessdata")
 DPI = 300
 DET_LONG_SIDE = 1280
 PACK_VERSION = 1
-API_VERSION = 2
+API_VERSION = 3
+PP_STRUCTURE_RUNTIME = os.path.join(HERE, "ppstructure-runtime")
+PP_STRUCTURE_WORKER = os.path.join(HERE, "pp_structure_worker.py")
 
 _render_cache = OrderedDict()
 _render_cache_lock = threading.Lock()
@@ -818,6 +820,87 @@ def _tess_uncertain(words, nchars):
 
 
 
+def pp_structure_is_installed():
+    return (os.path.isdir(os.path.join(PP_STRUCTURE_RUNTIME, "paddleocr")) and
+            os.path.isdir(os.path.join(PP_STRUCTURE_RUNTIME, "paddle")))
+
+
+def run_pp_structure(page_images, pages, tmpdir, lang, progress=None):
+    """Run the optional PP-StructureV3 pass in its isolated target directory."""
+    say = progress or (lambda *a, **k: None)
+    if not page_images:
+        return
+    if not pp_structure_is_installed():
+        message = "PP-StructureV3 尚未安装，请运行 setup\\install-ppstructure.bat"
+        for page_number in page_images:
+            pages[str(page_number)]["ppStructureError"] = message
+        return
+
+    import subprocess
+
+    manifest_path = os.path.join(tmpdir, "ppstructure-manifest.json")
+    result_path = os.path.join(tmpdir, "ppstructure-result.json")
+    manifest = {"pages": [{"page": pno, "path": image_path}
+                          for pno, image_path in sorted(page_images.items())]}
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False)
+
+    command = [sys.executable, "-S", PP_STRUCTURE_WORKER,
+               "--manifest", manifest_path, "--output", result_path, "--lang", lang]
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONPATH"] = PP_STRUCTURE_RUNTIME
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["FLAGS_use_mkldnn"] = "0"
+    model_cache_root = os.environ.get("LOCALAPPDATA") or safe_tmp_root()
+    model_cache = os.path.join(model_cache_root, "PaddleOCR", "PP-StructureV3")
+    os.makedirs(model_cache, exist_ok=True)
+    env["PADDLE_PDX_CACHE_HOME"] = model_cache
+    say(page=next(iter(page_images)), total=len(page_images), msg="PP-StructureV3 正在分析版面和表格…")
+    started = time.time()
+    timeout = max(900, len(page_images) * 480)
+    flags = 0x08004000 if os.name == "nt" else 0
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=timeout, env=env, creationflags=flags)
+        elapsed_ms = int((time.time() - started) * 1000)
+        if completed.returncode != 0:
+            exit_code = completed.returncode & 0xFFFFFFFF
+            if exit_code == 0xC0000005:
+                message = "PP-StructureV3 本机推理进程发生访问冲突（0xC0000005）"
+            else:
+                message = "PP-StructureV3 运行失败（退出码 0x%08X）" % exit_code
+            detail = (completed.stderr or completed.stdout or "").strip()[-700:]
+            if detail:
+                message += "\n" + detail
+            for page_number in page_images:
+                pages[str(page_number)]["ppStructureError"] = message
+            log("PP-StructureV3 失败：" + message[-500:])
+            return
+        with open(result_path, "r", encoding="utf-8") as f:
+            output = json.load(f)
+        output_pages = output.get("pages") or {}
+        for page_number in page_images:
+            page_result = output_pages.get(str(page_number))
+            if isinstance(page_result, dict):
+                pages[str(page_number)]["ppStructure"] = page_result
+            else:
+                pages[str(page_number)]["ppStructureError"] = "PP-StructureV3 没有返回此页结果"
+        log("PP-StructureV3 完成：%d 页，%.1f 秒，语言=%s" %
+            (len(page_images), elapsed_ms / 1000, lang))
+    except subprocess.TimeoutExpired:
+        message = "PP-StructureV3 运行超时"
+        for page_number in page_images:
+            pages[str(page_number)]["ppStructureError"] = message
+        log(message)
+    except Exception as e:
+        message = ("PP-StructureV3 运行失败：%s" % e)[:1200]
+        for page_number in page_images:
+            pages[str(page_number)]["ppStructureError"] = message
+        log(message)
+
+
 def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
     """识别一份 PDF，返回识别包（dict）。pdf_source 可以是文件路径或 PDF 的字节。"""
     import pypdfium2 as pdfium
@@ -834,8 +917,11 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
     n = len(doc)
     only_pages = args.get("only_pages")
     pp_only = bool(args.get("pp_only"))
+    pp_structure = bool(args.get("pp_structure"))
+    pp_structure_lang = args.get("pp_structure_lang", "it")
     log("\n=== %s（%d 页%s）===" % (display_name, n, ("，指定页=%s" % sorted(only_pages)) if only_pages else ""))
     pages = {}
+    pp_structure_images = {}
     tmpdir = tempfile.mkdtemp(prefix="scanocr_", dir=safe_tmp_root())
     pool = ThreadPoolExecutor(max_workers=max(1, args["tess_workers"])) if (tess_exe and not args["no_tess"] and not pp_only) else None
     futures = {}
@@ -873,6 +959,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             from PIL import Image
             ckey = (pdf_hash, pno, page_dpi) if pdf_hash else None
             cached = None
+            gray_arr = None
             if ckey is not None:
                 with _render_cache_lock:
                     cached = _render_cache.get(ckey)
@@ -903,6 +990,18 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                      "ppErr": None, "tessErr": None, "ppSkipped": False}
             pages[str(pno)] = entry
             Image.fromarray(clean_arr).save(bmp)
+            if pp_structure:
+                # Keep the table rules for the structure pass. The local engines
+                # use the line-cleaned image in bmp.
+                if gray_arr is None:
+                    source_img = page.render(scale=scale, rotation=rotation).to_pil().convert("L")
+                    gray_arr = np.asarray(source_img)
+                    source_img.close()
+                    if nchars < 20:
+                        gray_arr, _ = deskew_gray(gray_arr)
+                structure_image = os.path.join(tmpdir, "p%d-structure.png" % pno)
+                Image.fromarray(gray_arr).save(structure_image, format="PNG")
+                pp_structure_images[pno] = structure_image
             if t_box:
                 k_pt = entry["k"] or 1.0
                 entry["tableGrid"] = {
@@ -940,10 +1039,11 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             uncertain, reason = _tess_uncertain(words, nchars)
             if not uncertain and not args.get("force_pp"):
                 e["ppSkipped"] = True
-                try:
-                    os.remove(bmp)
-                except OSError:
-                    pass
+                if not pp_structure:
+                    try:
+                        os.remove(bmp)
+                    except OSError:
+                        pass
                 log("第 %d 页：Tesseract %.1f 秒，%d 词（%s，置信充足，跳过 PP-OCRv5）" % (pno, ms / 1000, len(words or []), reason))
             else:
                 log("第 %d 页：Tesseract %s，%d 词（%s），加入 PP-OCRv5 复核队列…" % (
@@ -971,10 +1071,11 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                 except Exception as ex:
                     e["ppErr"] = ("PP-OCRv5 出错：%s" % ex)[:200]
                 finally:
-                    try:
-                        os.remove(bmp)
-                    except OSError:
-                        pass
+                    if not pp_structure:
+                        try:
+                            os.remove(bmp)
+                        except OSError:
+                            pass
 
             say(page=pp_tasks[0][0], total=n, msg="PP-OCRv5 并行复核 %d 页中…" % len(pp_tasks))
             if pp_workers == 1:
@@ -983,6 +1084,8 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             else:
                 with ThreadPoolExecutor(max_workers=pp_workers) as pp_pool:
                     list(pp_pool.map(_run_pp_one, pp_tasks))
+        if pp_structure:
+            run_pp_structure(pp_structure_images, pages, tmpdir, pp_structure_lang, say)
     finally:
         if pool:
             pool.shutdown(wait=True)
@@ -990,6 +1093,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
         doc.close()
     pp_label = getattr(pp, "model_tag", "PP-OCRv5")
     pack = {"version": PACK_VERSION, "source": display_name, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "ppStructureLang": pp_structure_lang if pp_structure else None,
             "engines": {"pp": "PP-OCRv5（%s，本机 onnxruntime CPU）" % pp_label,
                         "tess": tess_version(tess_exe) if tess_exe and not args["no_tess"] else None},
             "pages": pages}
@@ -1035,7 +1139,8 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 state["tess_checked"] = True
             return state["pp"], state["tess"]
 
-    def run_job(jid, data, name, force_all, force_pp=False, pp_only=False, only_pages=None):
+    def run_job(jid, data, name, force_all, force_pp=False, pp_only=False, only_pages=None,
+                pp_structure=False, pp_structure_lang="it"):
         job = jobs[jid]
         try:
             with run_lock:
@@ -1046,6 +1151,8 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 a["force_pp"] = force_pp
                 a["pp_only"] = pp_only
                 a["only_pages"] = only_pages
+                a["pp_structure"] = pp_structure
+                a["pp_structure_lang"] = pp_structure_lang
                 job["pack"] = build_pack(data, name, a, pp, tess,
                                          progress=lambda **k: job.update({"msg": k.get("msg", ""), "page": k.get("page"), "total": k.get("total")}))
             job["state"] = "done"
@@ -1108,6 +1215,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 exe = find_tesseract() if not args["no_tess"] else None
                 return self._json(200, {"ok": True, "app": "scan_ocr", "version": PACK_VERSION, "apiVersion": API_VERSION,
                                         "tesseract": bool(exe), "tessVersion": tess_version(exe) if exe else None,
+                                        "ppStructure": pp_structure_is_installed(),
                                         "models": (os.path.isfile(os.path.join(MODELS, "ppocrv5_dict.txt")) and
                                                   any(os.path.isfile(os.path.join(MODELS, f)) for f in ("PP-OCRv5_server_det_infer.onnx", "PP-OCRv5_mobile_det_infer.onnx")) and
                                                   any(os.path.isfile(os.path.join(MODELS, f)) for f in ("PP-OCRv5_server_rec_infer.onnx", "PP-OCRv5_mobile_rec_infer.onnx")))})
@@ -1234,6 +1342,12 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
             force_all = (q.get("all") or ["0"])[0] in ("1", "true")
             force_pp = (q.get("force_pp") or ["0"])[0] in ("1", "true")
             pp_only = (q.get("pp_only") or ["0"])[0] in ("1", "true")
+            pp_structure = (q.get("pp_structure") or ["0"])[0] in ("1", "true")
+            pp_structure_lang = (q.get("pp_structure_lang") or ["it"])[0]
+            if pp_structure_lang not in ("it", "ch"):
+                return self._json(400, {"error": "PP-StructureV3 语言仅支持 it 或 ch"})
+            if pp_structure:
+                force_all = True
             pages_raw = (q.get("pages") or [""])[0]
             only_pages = {int(x) for x in pages_raw.split(",") if x.strip().isdigit()} or None
             try:
@@ -1251,7 +1365,9 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 # 只留最近 6 个任务，免得结果占内存
                 for old in list(jobs)[:-6]:
                     jobs.pop(old, None)
-            threading.Thread(target=run_job, args=(jid, data, name, force_all, force_pp, pp_only, only_pages), daemon=True).start()
+            threading.Thread(target=run_job,
+                             args=(jid, data, name, force_all, force_pp, pp_only, only_pages,
+                                   pp_structure, pp_structure_lang), daemon=True).start()
             self._json(200, {"job": jid})
 
     srv = None
@@ -1318,6 +1434,7 @@ def check_env():
         p = os.path.join(TESSDATA, l + ".traineddata")
         log("  语言包 %-8s %s" % (l, "正常" if os.path.isfile(p) else "缺失（Tesseract 将不能读这种语言）"))
     exe = find_tesseract()
+    log("  PP-StructureV3: %s" % ("available" if pp_structure_is_installed() else "optional component not installed"))
     if exe:
         log("  Tesseract：" + exe)
         log("    版本：" + tess_version(exe))
@@ -1347,7 +1464,8 @@ def _lower_process_priority():
 def main(argv):
     _lower_process_priority()
     args = {"all": False, "no_tess": False, "tess_workers": min(2, max(1, (os.cpu_count() or 4) // 2)), "pp_threads": max(1, min(4, (os.cpu_count() or 4) // 2)), "check": False,
-            "serve": False, "open": False, "port": 8765, "host": "127.0.0.1", "any_origin": False}
+            "serve": False, "open": False, "port": 8765, "host": "127.0.0.1", "any_origin": False,
+            "pp_structure": False, "pp_structure_lang": "it"}
     files = []
     it = iter(argv)
     for a in it:
@@ -1355,6 +1473,14 @@ def main(argv):
             args["all"] = True
         elif a == "--no-tess":
             args["no_tess"] = True
+        elif a == "--pp-structure":
+            args["pp_structure"] = True
+            args["all"] = True
+        elif a == "--pp-structure-lang":
+            args["pp_structure_lang"] = next(it)
+            if args["pp_structure_lang"] not in ("it", "ch"):
+                log("PP-StructureV3 language must be it or ch")
+                return 2
         elif a == "--check":
             args["check"] = True
         elif a == "--tess-workers":

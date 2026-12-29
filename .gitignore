@@ -2,6 +2,10 @@ __pycache__/
 *.pyc
 venv/
 .venv/
+.venv-ppstructure/
+ppstructure-runtime/
+ppstructure-models/
+scan_ocr.pid
 .idea/
 .vscode/
 .DS_Store

@@ -75,6 +75,15 @@
     <label><input type="checkbox" id="num" checked> 识别数字</label>
     <label title="连接本机识别程序时，电子版 PDF 也同时跑一遍双引擎 OCR 作为交叉保障"><input type="checkbox" id="forceOcr" checked> 电子版也启用双引擎核对</label>
   </div>
+  <div class="bar">
+    <label title="Use PP-StructureV3 as the primary OCR engine for scanned pages"><input type="checkbox" id="ppStructure" disabled> 扫描件启用 PP-StructureV3 版面复核</label>
+    <label>语言
+      <select id="ppStructureLang" disabled>
+        <option value="it">意大利语</option>
+        <option value="ch">中文</option>
+      </select>
+    </label>
+  </div>
 
   <div class="bar">
     <button id="download" disabled>下载 Excel</button>
@@ -945,9 +954,16 @@ function ocrReport(pages) {
   const sc = pages.filter(p => p.ocr || p.ocrVerify);
   if (!sc.length) return null;
   const infos = sc.map(p => p.ocrInfo || {});
+  const ppName = infos.some(info => info.ppEngine === 'PP-StructureV3') ? 'PP-StructureV3' : 'PP-OCRv5';
   const noPP = infos.filter(i => i.ppErr), noTess = infos.filter(i => i.tessErr);
   const lines = [];
   const ppSkipped = infos.filter(i => i.ppSkipped);
+  const structureErrors = infos.filter(i => i.ppStructureError);
+  const structureTables = infos.reduce((count, info) => count + (info.ppStructureTableCount || 0), 0);
+  if (ppName === 'PP-StructureV3') {
+    lines.push(`PP-StructureV3 已返回 ${infos.filter(info => info.ppEngine === 'PP-StructureV3').length} 页文字，检测到 ${structureTables} 个表格区域。`);
+  }
+  if (structureErrors.length) lines.push(`PP-StructureV3 有 ${structureErrors.length} 页未返回可用文字，已回退到当前可用的识别结果。首个原因：${structureErrors[0].ppStructureError}`);
   const dual = sc.filter(p => p.ocrInfo && !p.ocrInfo.ppErr && !p.ocrInfo.tessErr && !p.ocrInfo.ppSkipped);
   const sum = k => dual.reduce((s, p) => s + ((p.ocrInfo.stats || {})[k] || 0), 0);
   const all = dual.flatMap(p => p.ocrDiffs || []);
@@ -974,17 +990,49 @@ function ocrReport(pages) {
   }
   const rows = [['页', '同一行的内容', 'PP-OCRv5 读到', 'Tesseract 读到', '采用', '原因']];
   all.forEach(d => rows.push([d.page, d.hint, d.pp, d.tess, d.kind === 'onlyTess' ? '未采用' : (d.chosen === 'tess' ? 'Tesseract' : 'PP-OCRv5'), d.reason]));
-  return { top: lines.join('\n'), rows, hasRows: rows.length > 1,
+  const localizeEngine = value => typeof value === 'string' ? value.replace(/PP-OCRv5/g, ppName) : value;
+  return { top: localizeEngine(lines.join('\n')), rows: rows.map(row => row.map(localizeEngine)), hasRows: rows.length > 1,
     nDiff: all.length, nNum: diff.filter(d => d.numeric).length, nFixed: diff.filter(d => d.chosen === 'tess').length,
-    noPP: noPP.length, noTess: noTess.length, dual: dual.length, ppSkipped: ppSkipped.length, scanPages: sc.length };
+    noPP: noPP.length, noTess: noTess.length, dual: dual.length, ppSkipped: ppSkipped.length, scanPages: sc.length, ppEngine: ppName };
 }
 
 // 本机识别包（scan_ocr.py 生成的 .ocr.json）里一页的识别结果 → 和浏览器里识别后完全同样的对照流程。
 // 两个引擎各自读到的字和位置原样取自文件，对照、裁决、差异说明都还是用上面同一套代码。
+function hasPackOcr(pk) {
+  return !!pk && (
+    (Array.isArray(pk.pp) && pk.pp.length > 0) ||
+    (Array.isArray(pk.tess) && pk.tess.length > 0) ||
+    (Array.isArray(pk.ppStructure?.ocrLines) && pk.ppStructure.ocrLines.length > 0)
+  );
+}
+
 function ocrFromPack(pk, pageNo) {
-  const info = { ppMs: pk.ppMs, tessMs: pk.tessMs, tessLang: pk.tessLang, ppBackend: 'native', fromPack: true };
-  if (!pk.pp || !pk.pp.length) { if (pk.ppSkipped) info.ppSkipped = true; else info.ppErr = pk.ppErr || 'PP-OCRv5 这一页没有识别出文字'; }
-  if (!pk.tess || !pk.tess.length) info.tessErr = pk.tessErr || 'Tesseract 这一页没有识别出文字（0 词）';
+  const structureLines = Array.isArray(pk.ppStructure?.ocrLines) ? pk.ppStructure.ocrLines : [];
+  const ppLines = structureLines.length
+    ? structureLines.map(line => ({
+        text: String(line.text || ''),
+        x0: Number(line.x0), y0: Number(line.y0), x1: Number(line.x1), y1: Number(line.y1),
+        conf: Number(line.conf || 0)
+      })).filter(line => line.text.trim() && [line.x0, line.y0, line.x1, line.y1].every(Number.isFinite))
+    : (pk.pp || []);
+  const usingStructure = structureLines.length > 0 && ppLines.length > 0;
+  const structureError = pk.ppStructureError ||
+    (pk.ppStructure && !structureLines.length ? 'PP-StructureV3 returned no OCR lines' : '');
+  const info = {
+    ppMs: usingStructure ? (pk.ppStructure.ms || 0) : pk.ppMs,
+    tessMs: pk.tessMs,
+    tessLang: pk.tessLang,
+    ppBackend: 'native',
+    ppEngine: usingStructure ? 'PP-StructureV3' : 'PP-OCRv5',
+    ppStructureError: structureError,
+    ppStructureTableCount: Array.isArray(pk.ppStructure?.tables) ? pk.ppStructure.tables.length : 0,
+    fromPack: true
+  };
+  if (!ppLines.length) {
+    if (pk.ppSkipped && !pk.ppStructure) info.ppSkipped = true;
+    else info.ppErr = structureError || pk.ppErr || 'No OCR text returned';
+  }
+  if (!pk.tess || !pk.tess.length) info.tessErr = pk.tessErr || 'Tesseract returned no OCR words';
   const k = pk.k;
   const fixDigits = (t, x0) => (x0 / k > 340 && /^[\dZzOo.,]+$/.test(t.trim())) ? t.replace(/[Zz]/g, '2').replace(/[Oo]/g, '0') : t;
   const tessWords = (pk.tess || []).map(w => ({ text: fixDigits(w.text || '', w.x0), bbox: { x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1 }, confidence: w.conf }));
@@ -1005,28 +1053,27 @@ function ocrFromPack(pk, pageNo) {
       return it;
     });
   };
-  if (pk.pp && pk.pp.length && pk.tess && pk.tess.length) {
-    const m = ocrMerge(pk.pp, tessWords, k, pageNo);
+  if (ppLines.length && pk.tess && pk.tess.length) {
+    const m = ocrMerge(ppLines, tessWords, k, pageNo);
     info.stats = m.stats;
     return { items: snapGrid(m.items), diffs: m.diffs, info };
   }
-  if (pk.pp) return { items: snapGrid(ocrMerge(pk.pp, [], k, pageNo).items), diffs: [], info };
-  if (pk.tess) {
-    const items = tessWords.filter(w => w.text.trim() && !/^[_\-—.'‘’]+$/.test(w.text.trim()))
-      .map(w => ({ str: w.text.replace(/[|\[\]{}¦]/g, '').trim(), x: w.bbox.x0 / k, y: (w.bbox.y0 + w.bbox.y1) / 2 / k, w: (w.bbox.x1 - w.bbox.x0) / k, h: 8 }))
+  if (ppLines.length) return { items: snapGrid(ocrMerge(ppLines, [], k, pageNo).items), diffs: [], info };
+  if (pk.tess && pk.tess.length) {
+    const items = tessWords.filter(w => w.text.trim())
+      .map(w => ({ str: w.text.replace(/[|\[\]{}娄]/g, '').trim(), x: w.bbox.x0 / k, y: (w.bbox.y0 + w.bbox.y1) / 2 / k, w: (w.bbox.x1 - w.bbox.x0) / k, h: 8 }))
       .filter(i => i.str);
     return { items: snapGrid(items), diffs: [], info };
   }
-  throw new Error('识别包里这一页两个引擎都没有结果');
+  throw new Error('OCR pack has no results for this page');
 }
-
 // ===== 本机识别程序（识别包里的 scan_ocr.py --serve）=====
 // 网页没有权限直接启动电脑上的程序，所以识别包里有个很小的本机服务，只监听 127.0.0.1。
 // 网页检测到它在运行，遇到扫描页就把 PDF 交给它识别（用识别包里的 Python 和 Tesseract），拿回的结果走和浏览器里识别完全相同的对照与核对。
 // 检测不到、或者它出错，就自动退回浏览器里自己识别（较慢）。
 const LOCAL_PORTS = [8765, 8766, 8767, 8768, 8769, 8770, 8771, 8772, 8773, 8774, 8775, 8776];
-const EXPECTED_API_VERSION = 2;
-let localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', apiVersion: 1, why: '' };
+const EXPECTED_API_VERSION = 3;
+let localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', ppStructure: false, apiVersion: 1, why: '' };
 let localPackCache = null;           // { key, pack }：同一份 PDF 不重复识别
 async function detectLocalSvc() {
   const bases = [];
@@ -1039,7 +1086,7 @@ async function detectLocalSvc() {
       clearTimeout(tm);
       const j = await r.json();
       if (j && j.app === 'scan_ocr') {
-        localSvc = { ok: true, base: b, tesseract: !!j.tesseract, tessVersion: j.tessVersion || '', models: j.models !== false, apiVersion: j.apiVersion || 1, why: '' };
+        localSvc = { ok: true, base: b, tesseract: !!j.tesseract, tessVersion: j.tessVersion || '', ppStructure: j.ppStructure === true, models: j.models !== false, apiVersion: j.apiVersion || 1, why: '' };
         showSvc();
         return localSvc;
       }
@@ -1052,18 +1099,31 @@ async function detectLocalSvc() {
 function showSvc() {
   const el = $('svc');
   if (!el) return;
+  const structureOption = $('ppStructure');
+  const structureLanguage = $('ppStructureLang');
+  if (structureOption) structureOption.disabled = !localSvc.ppStructure;
+  if (structureLanguage) structureLanguage.disabled = !localSvc.ppStructure;
   const verWarn = (localSvc.ok && (localSvc.apiVersion || 1) < EXPECTED_API_VERSION)
     ? '（⚠ 服务端版本较旧，建议替换 scan_ocr.py 并重启「启动.bat」）'
     : '';
   el.textContent = localSvc.ok
     ? `本机识别程序：已连接${localSvc.models === false ? '，但模型文件缺失' : ''}（Tesseract ${localSvc.tesseract ? '可用，双引擎' : '没找到，只有 PP-OCRv5 一个引擎'}）${verWarn}。扫描件会交给它识别。`
     : '本机识别程序：没检测到。扫描件会在浏览器里识别（较慢）。想更快：双击识别包里的「启动.bat」，再刷新本页。';
+  if (localSvc.ok) el.textContent += localSvc.ppStructure
+    ? ' PP-StructureV3 已就绪，可按需勾选。'
+    : ' PP-StructureV3 未检测到，安装可选组件后重启服务即可启用。';
   el.className = 'tip ' + (localSvc.ok ? 'svc-ok' : 'svc-off');
 }
-async function runLocalOcr(myJob, forceAll = false, forcePP = false, pagesList = null, ppOnly = false) {
+async function runLocalOcr(myJob, forceAll = false, forcePP = false, pagesList = null, ppOnly = false, ppStructure = null, ppStructureLang = '') {
+  if (ppStructure === null) {
+    const settings = currentPpStructureSettings();
+    ppStructure = settings.enabled;
+    ppStructureLang = settings.lang;
+  }
+  if (ppStructure && !localSvc.ppStructure) throw new Error('PP-StructureV3 未就绪，请安装组件并重启「启动.bat」');
   const base = localSvc.base;
   const buf = await currentFile.arrayBuffer();
-  const r = await fetch(base + '/ocr?name=' + encodeURIComponent(currentFile.name) + (forceAll ? '&all=1' : '') + (forcePP ? '&force_pp=1' : '') + (ppOnly ? '&pp_only=1' : '') + (pagesList && pagesList.length ? '&pages=' + pagesList.join(',') : ''), { method: 'POST', body: buf });
+  const r = await fetch(base + '/ocr?name=' + encodeURIComponent(currentFile.name) + (forceAll ? '&all=1' : '') + (forcePP ? '&force_pp=1' : '') + (ppOnly ? '&pp_only=1' : '') + (ppStructure ? '&pp_structure=1&pp_structure_lang=' + encodeURIComponent(ppStructureLang) : '') + (pagesList && pagesList.length ? '&pages=' + pagesList.join(',') : ''), { method: 'POST', body: buf });
   const j = await r.json();
   if (!j.job) throw new Error(j.error || '本机识别程序没有接受这个任务');
   for (;;) {
@@ -1076,6 +1136,21 @@ async function runLocalOcr(myJob, forceAll = false, forcePP = false, pagesList =
     setStatus(`正在用本机识别程序识别…${s.msg ? ' ' + s.msg : ''}`);
   }
 }
+
+function currentPpStructureSettings() {
+  return {
+    enabled: $('ppStructure')?.checked === true,
+    lang: $('ppStructureLang')?.value || 'it'
+  };
+}
+['ppStructure', 'ppStructureLang'].forEach(id => {
+  const control = $(id);
+  if (!control) return;
+  control.addEventListener('change', () => {
+    localPackCache = null;
+    if (currentFile) convert();
+  });
+});
 
 function ocrToItems(lines, scale) {
   return lines.flatMap(line => {
@@ -2950,41 +3025,68 @@ function parseSctDsctInvoice(pages) {
   const plainNum = s => Number(s.replace(',', '.'));
 
   pages.forEach(p => {
-    groupRows(p.items).forEach(row => {
-      const line = toWords(row).map(w => w.text).join(' ');
-      const m = line.match(ROW);
-      if (m) {
-        items.push({ code: m[1], barcode: m[2], desc: m[3], qty: Number(m[4]), price: plainNum(m[5]),
-          // 折扣百分号去掉，只保留数字，方便直接参与计算和排序
-          sct: m[6] ? plainNum(m[6].replace('%', '')) : '', dsct: plainNum(m[7]), iva: plainNum(m[8]), ivato: plainNum(m[9]), imp: plainNum(m[10]) });
-        return;
-      }
-      // 文件最后一页的总计：先出现 "TOT 数量合计"，再出现 "TOT IMP(€) IVA(%) Imposta(€)"
-      // 标题行（有时还带 "TOT(€)"），然后紧跟着几个数字：税前合计、税率、税额，
-      // 最后一个数字是含税总金额——这几个数字有时挤在同一行，有时分成两行，两种都要认
-      let x;
-      if (docQty === null && (x = line.match(/^TOT\s+(\d+)$/i))) { docQty = Number(x[1]); return; }
-      if (docTotal === null && (x = line.match(/^(\d[\d.,]*)\s+(\d{1,2}(?:[.,]\d+)?)\s+(\d[\d.,]*)\s+(\d[\d.,]*)$/))) {
-        // 一行里挤着四个数字：税前合计、税率、税额、含税总金额
-        const a = plainNum(x[1]), b = plainNum(x[2]), c = plainNum(x[3]), d = plainNum(x[4]);
-        if ([a, b, c, d].every(v => typeof v === 'number') && b > 0 && b < 30) {
-          docNet = a; docTax = c; docTotal = d; return;
+    const parsedRows = [];
+    const pendingOthers = [];
+    const sameRow = (a, b) => Math.abs(a.y - b.y) <= Math.max(2, Math.min(a.h || 8, b.h || 8) * 0.5);
+    const parseRows = (sourceItems, supplemental = false) => {
+      groupRows(sourceItems).forEach(row => {
+        const line = toWords(row).map(w => w.text).join(' ');
+        const m = line.match(ROW);
+        if (m) {
+          if (supplemental && parsedRows.some(parsed => sameRow(parsed, row))) return;
+          items.push({ code: m[1], barcode: m[2], desc: m[3], qty: Number(m[4]), price: plainNum(m[5]),
+            // 折扣百分号去掉，只保留数字，方便直接参与计算和排序
+            sct: m[6] ? plainNum(m[6].replace('%', '')) : '', dsct: plainNum(m[7]), iva: plainNum(m[8]), ivato: plainNum(m[9]), imp: plainNum(m[10]) });
+          parsedRows.push(row);
+          return;
         }
-      }
-      // 这三个数字后面有时紧跟付款方式（如 "957.35 22 210.62 Bonifico"），含税总额则印在下一行，所以结尾允许跟一个字母开头的词
-      if (docNet === null && (x = line.match(/^(\d[\d.,]*)\s+(\d{1,2}(?:[.,]\d+)?)\s+(\d[\d.,]*)(?:\s+[A-Za-z].*)?$/)) && /IMP/i.test(allText)) {
-        // 粗略形状对上（金额 税率 金额），再用数值范围过滤，避免误识别成别的行
-        const a = plainNum(x[1]), b = plainNum(x[2]), c = plainNum(x[3]);
-        if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number' && b > 0 && b < 30) {
-          docNet = a; docTax = c;
+        if (supplemental) return;
+        // 文件最后一页的总计：先出现 "TOT 数量合计"，再出现 "TOT IMP(€) IVA(%) Imposta(€)"
+        // 标题行（有时还带 "TOT(€)"），然后紧跟着几个数字：税前合计、税率、税额，
+        // 最后一个数字是含税总金额——这几个数字有时挤在同一行，有时分成两行，两种都要认
+        let x;
+        if (docQty === null && (x = line.match(/^TOT\s+(\d+)$/i))) { docQty = Number(x[1]); return; }
+        if (docTotal === null && (x = line.match(/^(\d[\d.,]*)\s+(\d{1,2}(?:[.,]\d+)?)\s+(\d[\d.,]*)\s+(\d[\d.,]*)$/))) {
+          // 一行里挤着四个数字：税前合计、税率、税额、含税总金额
+          const a = plainNum(x[1]), b = plainNum(x[2]), c = plainNum(x[3]), d = plainNum(x[4]);
+          if ([a, b, c, d].every(v => typeof v === 'number') && b > 0 && b < 30) {
+            docNet = a; docTax = c; docTotal = d; return;
+          }
         }
-        return;
-      }
-      if ((x = line.match(/^(\d[\d.,]*)$/)) && docNet !== null && docTotal === null && toNumber(x[1]) > docNet) {
-        docTotal = toNumber(x[1]); return;
-      }
-      if (line) others.push([p.page, line]);
-    });
+        // 这三个数字后面有时紧跟付款方式（如 "957.35 22 210.62 Bonifico"），含税总额则印在下一行，所以结尾允许跟一个字母开头的词
+        if (docNet === null && (x = line.match(/^(\d[\d.,]*)\s+(\d{1,2}(?:[.,]\d+)?)\s+(\d[\d.,]*)(?:\s+[A-Za-z].*)?$/)) && /IMP/i.test(allText)) {
+          // 粗略形状对上（金额 税率 金额），再用数值范围过滤，避免误识别成别的行
+          const a = plainNum(x[1]), b = plainNum(x[2]), c = plainNum(x[3]);
+          if (typeof a === 'number' && typeof b === 'number' && typeof c === 'number' && b > 0 && b < 30) {
+            docNet = a; docTax = c;
+          }
+          return;
+        }
+        if ((x = line.match(/^(\d[\d.,]*)$/)) && docNet !== null && docTotal === null && toNumber(x[1]) > docNet) {
+          docTotal = toNumber(x[1]); return;
+        }
+        if (line) pendingOthers.push({ row, line });
+      });
+    };
+    parseRows(p.items || []);
+
+    // PP-OCR 有时把整条商品行合成一个文字块，数字列之间没有空格。
+    // 保留 PP-OCR 首选结果，同时用 Tesseract 的原始坐标词补回无法匹配的商品行。
+    const pk = p.ocr && p._rawPk;
+    const scale = Number(pk && pk.k);
+    if (pk && Array.isArray(pk.tess) && Number.isFinite(scale) && scale > 0) {
+      const tessItems = pk.tess.map(word => {
+        const str = String(word && word.text || '').replace(/[|\[\]{}¦]/g, '').trim();
+        const x0 = Number(word && word.x0), x1 = Number(word && word.x1);
+        const y0 = Number(word && word.y0), y1 = Number(word && word.y1);
+        if (!str || ![x0, x1, y0, y1].every(Number.isFinite) || x1 <= x0 || y1 <= y0) return null;
+        return { str, x: x0 / scale, y: (y0 + y1) / (2 * scale), w: (x1 - x0) / scale, h: (y1 - y0) / scale };
+      }).filter(Boolean);
+      if (tessItems.length) parseRows(tessItems, true);
+    }
+    for (const entry of pendingOthers) {
+      if (!parsedRows.some(parsed => sameRow(parsed, entry.row))) others.push([p.page, entry.line]);
+    }
   });
   if (!items.length) return null;
   // 含税总额没从"一行里的四个数字"读到时，按 "TOT (€)" 标签补读（标签和数字常常分在上下两行）
@@ -10653,7 +10755,13 @@ function parseReviewFourteenFifteen(pages) {
         else if (record.price !== null && record.netUnitPrice !== null) {
           // Compare at the printed five-decimal unit precision; retain both printed prices unchanged.
           const expected = Math.round(record.price*(1+discount/100)*100000)/100000;
-          if (Math.round(record.netUnitPrice*100000) !== Math.round(expected*100000)) {
+          // A carton price can confirm the printed net unit price when the original formula rounds at cents.
+          const cartonAmountConfirmsDiscount = record.packSize !== null && record.packSize > 0 &&
+            record.cartonPrice !== null && record.quantity !== null && record.amount !== null &&
+            Math.round(record.price*record.packSize*(1+discount/100)*100) === Math.round(record.cartonPrice*100) &&
+            Math.round(record.netUnitPrice*record.packSize*100) === Math.round(record.cartonPrice*100) &&
+            Math.round(record.cartonPrice*record.quantity*100) === Math.round(record.amount*100);
+          if (Math.round(record.netUnitPrice*100000) !== Math.round(expected*100000) && !cartonAmountConfirmsDiscount) {
             const discrepancy = {page:page.page,code:record.code,printedNetUnitPrice:record.netUnitPrice,calculatedFromPrintedPriceDiscount:expected};
             sourceDiscrepancies.push(discrepancy);
             issues.push('原印折后单价与单价/折扣不同，保留原值');
@@ -13918,6 +14026,328 @@ function separateVerifiedTaxFooter473(pages, result) {
   };
 }
 
+// FZ SRLS commercial invoices use a stable eight-column A4 form. PDF.js can
+// retain the invoice header and EANs while dropping the ruled product cells,
+// so this template reads the OCR engines' coordinates and checks each row.
+function parseFzSrlsInvoice(pages) {
+  if (!Array.isArray(pages) || pages.length < 2 || pages.length > 12) return null;
+
+  const clean = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+  const parseNumber = value => {
+    let text = String(value ?? '').normalize('NFKC').replace(/[\s€%]/g, '')
+      .replace(/[Oo]/g, '0').replace(/[Zz]/g, '2');
+    if (!/^[+-]?\d[\d.,]*$/.test(text)) return null;
+    if (text.includes(',')) {
+      const comma = text.lastIndexOf(',');
+      const integer = text.slice(0, comma).replace(/[.,]/g, '');
+      const fraction = text.slice(comma + 1).replace(/[.,]/g, '');
+      text = integer + '.' + fraction;
+    } else if ((text.match(/\./g) || []).length > 1) {
+      const dot = text.lastIndexOf('.');
+      text = text.slice(0, dot).replace(/\./g, '') + text.slice(dot);
+    }
+    const number = Number(text);
+    return Number.isFinite(number) ? number : null;
+  };
+  const confidence = value => {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < 0) return 0;
+    return number <= 1 ? number * 100 : number;
+  };
+  const rawSource = (page, engine) => {
+    const pack = page?._rawPk;
+    const scale = Number(pack?.k);
+    const words = pack?.[engine];
+    if (!Array.isArray(words) || !words.length || !Number.isFinite(scale) || scale <= 0) return null;
+    return {
+      name: engine,
+      words: words.filter(word => word && typeof word.text === 'string' &&
+        [word.x0, word.y0, word.x1, word.y1].every(Number.isFinite)).map(word => ({
+        text: word.text,
+        x0: word.x0 / scale,
+        x1: word.x1 / scale,
+        y: (word.y0 + word.y1) / 2 / scale,
+        confidence: confidence(word.conf)
+      }))
+    };
+  };
+  const itemSource = (name, items) => ({
+    name,
+    words: items.filter(item => item && typeof item.str === 'string' &&
+      Number.isFinite(item.x) && Number.isFinite(item.y)).map(item => ({
+      text: item.str,
+      x0: item.x,
+      x1: item.x + Math.max(1, Number(item.w) || 1),
+      y: item.y,
+      confidence: confidence(item.confidence)
+    }))
+  });
+  const pageData = pages.map((page, index) => {
+    const nativeItems = Array.isArray(page?.items) ? page.items : [];
+    const sources = [rawSource(page, 'pp'), rawSource(page, 'tess')].filter(Boolean);
+    if (!sources.length && page?.ocr) sources.push(itemSource('browser-ocr', nativeItems));
+    return {
+      page,
+      pageNumber: Number(page?.page) || index + 1,
+      nativeItems,
+      nativeSource: itemSource('native', nativeItems),
+      sources
+    };
+  });
+  const allText = pageData.flatMap(data => [
+    ...data.nativeItems.map(item => clean(item?.str)),
+    ...data.sources.flatMap(source => source.words.map(word => clean(word.text)))
+  ]).join(' ');
+  if (!/\bFZ\s+SRLS\b/i.test(allText) || !/\bFATTURA\b/i.test(allText) ||
+      !/\b000000\d{4}\b/.test(allText)) return null;
+
+  const header = ['条码', '品名', '数量', '单价', '折扣1(%)', '折扣2(%)', '折后单价(未税)', '含税单价', 'IVA', '金额(含税)', '核对'];
+  const blocked = (strategy, reason) => ({
+    rows: [header, ['', '', '', '', '', '', '', '', '', '', '请核对（' + reason + '）']],
+    others: [], sourceRows: [], rawRows: [], invoiceLines: [],
+    count: 0, withBarcode: 0, bad: 1, checked: false, blocked: true,
+    parseStrategy: strategy,
+    note: 'FZ SRLS 发票版式已识别，但' + reason + '。没有回退到通用列猜测，也没有导出商品明细。'
+  });
+  const hasOcr = pageData.some(data => data.sources.some(source => source.words.length));
+  if (!hasOcr) return blocked('fz-srls-ocr-required', '商品表格的文字层缺失，需要本机双引擎 OCR');
+
+  const anchors = [];
+  for (const data of pageData) {
+    for (const source of data.sources) {
+      for (const word of source.words) {
+        const code = clean(word.text);
+        if (!/^\d{13}$/.test(code) || word.x0 < 10 || word.x0 > 90 || word.y < 245 || word.y > 820) continue;
+        const candidate = { pageNumber: data.pageNumber, y: word.y, code, confidence: word.confidence };
+        const existing = anchors.find(anchor => anchor.pageNumber === data.pageNumber && Math.abs(anchor.y - candidate.y) < 4);
+        if (!existing) anchors.push(candidate);
+        else if (candidate.confidence > existing.confidence) Object.assign(existing, candidate);
+      }
+    }
+  }
+  anchors.sort((a, b) => a.pageNumber - b.pageNumber || a.y - b.y);
+  if (!anchors.length) return blocked('fz-srls-ocr-required', 'OCR 没有找到可定位的商品条码行');
+
+  const readCandidates = (sources, xMin, xMax, yMin, yMax, numeric = true) => {
+    return sources.map(source => {
+      const hits = source.words.filter(word => word.x0 >= xMin && word.x0 < xMax &&
+        word.y >= yMin && word.y <= yMax).sort((a, b) => a.x0 - b.x0);
+      const raw = hits.map(word => clean(word.text)).join(numeric ? '' : ' ').trim();
+      const value = numeric ? parseNumber(raw) : raw;
+      const score = hits.length ? hits.reduce((sum, word) => sum + word.confidence, 0) / hits.length : 0;
+      return { raw, value, score, source: source.name };
+    }).filter(candidate => candidate.raw && (!numeric || candidate.value !== null))
+      .sort((a, b) => b.score - a.score);
+  };
+  const readCandidate = (...args) => readCandidates(...args)[0] || { raw: '', value: null, score: 0 };
+  const readDiscountCandidates = (sources, xMin, xMax, yMin, yMax) => sources.map(source => {
+    const hits = source.words.filter(word => word.x0 >= xMin && word.x0 < xMax &&
+      word.y >= yMin && word.y <= yMax).sort((a, b) => a.x0 - b.x0);
+    const raw = hits.map(word => clean(word.text)).join(' ').trim();
+    const printedParts = raw.match(/[+-]?\d[\d.,]*\s*%/g);
+    const parts = printedParts ? printedParts.map(part => part.trim()) :
+      hits.map(word => clean(word.text)).filter(text => parseNumber(text) !== null);
+    const values = parts.map(parseNumber);
+    const score = hits.length ? hits.reduce((sum, word) => sum + word.confidence, 0) / hits.length : 0;
+    return { raw, parts, values, score, source: source.name };
+  }).filter(candidate => candidate.values.length && candidate.values.every(value => Number.isFinite(value)))
+    .sort((a, b) => b.score - a.score);
+  const readDescription = (sources, yMin, yMax) => {
+    const candidates = sources.map(source => {
+      const hits = source.words.filter(word => word.x0 >= 90 && word.x0 < 255 &&
+        word.y >= yMin && word.y < yMax).sort((a, b) => a.y - b.y || a.x0 - b.x0);
+      const raw = hits.map(word => clean(word.text)).filter(Boolean).join(' ').trim();
+      const score = hits.length ? hits.reduce((sum, word) => sum + word.confidence, 0) / hits.length : 0;
+      return { raw, score };
+    }).filter(candidate => candidate.raw);
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0]?.raw || '';
+  };
+
+  const rows = [];
+  const sourceRows = [];
+  const invoiceLines = [];
+  const productPages = new Set(anchors.map(anchor => anchor.pageNumber));
+  for (const anchor of anchors) {
+    const data = pageData.find(page => page.pageNumber === anchor.pageNumber);
+    if (!data?.sources.length) return blocked('fz-srls-ocr-required', '第 ' + anchor.pageNumber + ' 页没有 OCR 字段');
+    const pageAnchors = anchors.filter(item => item.pageNumber === anchor.pageNumber);
+    const localIndex = pageAnchors.indexOf(anchor);
+    const previous = pageAnchors[localIndex - 1];
+    const next = pageAnchors[localIndex + 1];
+    const yMin = Math.max(anchor.y - 5.8, previous ? (previous.y + anchor.y) / 2 + 0.2 : anchor.y - 5.8);
+    const yMax = Math.min(anchor.y + 5.8, next ? (anchor.y + next.y) / 2 - 0.2 : anchor.y + 5.8);
+    const discountYMin = Math.max(anchor.y - 12, previous ? (previous.y + anchor.y) / 2 + 0.2 : anchor.y - 12);
+    const discountYMax = Math.min(anchor.y + 12, next ? (anchor.y + next.y) / 2 - 0.2 : anchor.y + 12);
+    const read = (xMin, xMax) => readCandidate(data.sources, xMin, xMax, yMin, yMax);
+    const quantity = read(255, 292);
+    const price = read(292, 337);
+    const grossUnit = read(425, 487);
+    const vat = read(487, 524);
+    const amount = read(524, 590);
+    const discountCandidates = readDiscountCandidates(data.sources, 337, 405, discountYMin, discountYMax)
+      .filter(candidate => candidate.values.every(value => Math.abs(value) <= 100));
+    let discount = discountCandidates[0] || { raw: '', parts: [], values: [], score: 0 };
+    const distinctDiscounts = new Set(discountCandidates.map(candidate =>
+      JSON.stringify(candidate.values.map(value => Math.abs(value)))));
+    if (distinctDiscounts.size > 1 && price.value !== null && grossUnit.value !== null &&
+        vat.value !== null && vat.value >= 0) {
+      const matchingDiscounts = discountCandidates.filter(candidate => {
+        const netAfterDiscounts = candidate.values.reduce((net, value) => net * (1 - Math.abs(value) / 100), price.value);
+        const expectedGross = netAfterDiscounts * (1 + vat.value / 100);
+        return Math.abs(expectedGross - grossUnit.value) <= 0.008;
+      });
+      const matchingValues = new Set(matchingDiscounts.map(candidate =>
+        JSON.stringify(candidate.values.map(value => Math.abs(value)))));
+      if (matchingValues.size === 1) {
+        discount = matchingDiscounts.find(candidate =>
+          JSON.stringify(candidate.values.map(value => Math.abs(value))) === [...matchingValues][0]);
+      }
+    }
+    const descriptionEnd = next ? next.y - 1.5 : Math.min(820, anchor.y + 40);
+    const description = readDescription(data.sources, anchor.y - 4, descriptionEnd);
+    const discountValues = discount.values.map(value => Math.abs(value));
+    const discountValue = discountValues[0] ?? null;
+    const secondDiscountValue = discountValues[1] ?? null;
+    const vatRate = vat.value;
+    const quantityValue = quantity.value;
+    const priceValue = price.value;
+    const grossValue = grossUnit.value;
+    const amountValue = amount.value;
+    const discountedUnit = grossValue !== null && vatRate !== null && vatRate >= 0
+      ? Math.round((grossValue / (1 + vatRate / 100)) * 10000) / 10000 : null;
+    const expectedAmount = quantityValue !== null && grossValue !== null
+      ? Math.round(quantityValue * grossValue * 100) / 100 : null;
+    const issues = [];
+    if (discountValues.length > 2) issues.push('原印折扣超过两项，未完整输出');
+    if (!description) issues.push('缺品名');
+    if (quantityValue === null || quantityValue <= 0) issues.push('缺数量');
+    if (priceValue === null || priceValue < 0) issues.push('缺单价');
+    if (grossValue === null || grossValue < 0) issues.push('缺IVATO含税单价');
+    if (vatRate === null || vatRate < 0 || vatRate > 100) issues.push('缺IVA');
+    if (amountValue === null || amountValue < 0) issues.push('缺金额');
+    if (expectedAmount !== null && amountValue !== null &&
+        Math.round(expectedAmount * 100) !== Math.round(amountValue * 100)) {
+      issues.push('数量×IVATO应为' + expectedAmount.toFixed(2));
+    }
+    if (discountValues.length && priceValue !== null && grossValue !== null && vatRate !== null) {
+      const netAfterDiscounts = discountValues.reduce((net, value) => net * (1 - value / 100), priceValue);
+      const expectedGross = netAfterDiscounts * (1 + vatRate / 100);
+      if (Math.abs(expectedGross - grossValue) > 0.008) issues.push('原价、折扣与IVATO不一致');
+    }
+
+    const rowIndex = rows.length;
+    const check = issues.length ? '请核对（' + issues.join('；') + '）' : '✓';
+    const displayedDiscount = discountValue === null ? '' : discountValue;
+    const displayedSecondDiscount = secondDiscountValue === null ? '' : secondDiscountValue;
+    const displayedQuantity = quantityValue === null ? '' : quantityValue;
+    const displayedPrice = priceValue === null ? '' : priceValue;
+    const displayedDiscountedUnit = discountedUnit === null ? '' : discountedUnit;
+    const displayedGrossUnit = grossValue === null ? '' : grossValue;
+    const displayedVat = vatRate === null ? '' : vatRate;
+    const displayedAmount = amountValue === null ? '' : amountValue;
+    rows.push([anchor.code, description, displayedQuantity, displayedPrice, displayedDiscount, displayedSecondDiscount,
+      displayedDiscountedUnit, displayedGrossUnit, displayedVat, displayedAmount, check]);
+    sourceRows.push({ page: anchor.pageNumber, y: anchor.y, cells: [anchor.code, description,
+      quantity.raw, price.raw, discount.raw, grossUnit.raw, vat.raw, amount.raw] });
+
+    const line = normalizeInvoiceLine({
+      barcode: anchor.code,
+      description,
+      quantity: quantityValue,
+      quantityRaw: quantity.raw,
+      confidence: Math.round(Math.min(anchor.confidence || 0, quantity.score || 0, price.score || 0, grossUnit.score || 0)),
+      unitPrice: priceValue,
+      unitPriceRaw: price.raw,
+      grossUnitPrice: grossValue,
+      grossUnitPriceRaw: grossUnit.raw,
+      discountPercent: displayedDiscount,
+      discountPercentRaw: discount.parts[0] || '',
+      discounts: discountValues.map((percent, index) => ({ raw: discount.parts[index] || String(percent), percent })),
+      discountedUnitPrice: discountedUnit,
+      discountedUnitPriceRaw: '',
+      amount: amountValue,
+      amountRaw: amount.raw,
+      vatRate,
+      vatRateRaw: vat.raw,
+      amountCheck: null,
+      rawFields: [
+        { name: 'COD.PROD.', value: anchor.code },
+        { name: 'DESCRIZIONE', value: description },
+        { name: 'Q.TA', value: quantity.raw },
+        { name: 'PREZZ', value: price.raw },
+        { name: '%SC.1', value: discount.parts[0] || '' },
+        { name: '%SC.2', value: discount.parts[1] || '' },
+        { name: '折后单价(未税，计算)', value: '' },
+        { name: 'IVATO', value: grossUnit.raw },
+        { name: 'IVA', value: vat.raw },
+        { name: 'TOTALE', value: amount.raw },
+        { name: '核对', value: check }
+      ],
+      source: { templateId: 'fz-srls-fattura-v1', page: anchor.pageNumber, y: anchor.y, rowIndex }
+    });
+    const amountRules = resolveInvoiceAmountRules(line, '金额(含税)', 2, 0.005);
+    if (amountRules) line.amountCheck = checkDiscountedInvoiceLine(line, {
+      amountDigits: 2, displayTolerance: 0.005, maximumDiscountPercent: 100, ...amountRules
+    });
+    invoiceLines.push(line);
+  }
+
+  const totals = [];
+  for (const data of pageData) {
+    const sources = [...data.sources, data.nativeSource];
+    for (const source of sources) {
+      const labels = source.words.filter(word => /^totale$/i.test(clean(word.text)) && word.x0 < 80 && word.y > 250);
+      for (const label of labels) {
+        const readTotal = (xMin, xMax) => readCandidate([source], xMin, xMax, label.y - 5.8, label.y + 5.8);
+        const net = readTotal(70, 150);
+        const tax = readTotal(245, 315);
+        const gross = readTotal(330, 410);
+        if (gross.value !== null) totals.push({ net, tax, gross, score: label.confidence + net.score + tax.score + gross.score });
+      }
+    }
+  }
+  totals.sort((a, b) => b.score - a.score);
+  const printed = totals[0] || null;
+  const docNet = printed?.net.value ?? null;
+  const docTax = printed?.tax.value ?? null;
+  const docTotal = printed?.gross.value ?? null;
+  const allAmounts = rows.every(row => typeof row[9] === 'number');
+  const allNetPrices = invoiceLines.every(line => Number.isFinite(line.discountedUnitPrice) && Number.isFinite(line.quantity));
+  const total = allAmounts ? Math.round(rows.reduce((sum, row) => sum + row[9], 0) * 100) / 100 : null;
+  const totalNet = allNetPrices ? Math.round(invoiceLines.reduce((sum, line) => sum + line.discountedUnitPrice * line.quantity, 0) * 100) / 100 : null;
+  const summaryMismatch = total !== null && docTotal !== null &&
+    Math.round(total * 100) !== Math.round(docTotal * 100);
+  const missingSummary = docTotal === null;
+  const rowIssues = rows.filter(row => String(row[10] || '').startsWith('请核对')).length;
+  const ppMissing = [...productPages].some(pageNumber => {
+    const data = pageData.find(item => item.pageNumber === pageNumber);
+    return !data?.sources.some(source => source.name === 'pp');
+  });
+  if (ppMissing && (rowIssues > 0 || summaryMismatch || missingSummary)) {
+    return blocked('fz-srls-pp-required', 'Tesseract 结果存在字段或总额疑点，需要 PP-OCRv5 复核');
+  }
+
+  const bad = rowIssues + (summaryMismatch || missingSummary ? 1 : 0);
+  const summaryWarnings = [];
+  if (missingSummary) summaryWarnings.push('未读到票面含税总额');
+  else if (summaryMismatch) summaryWarnings.push('明细含税合计' + total.toFixed(2) + '与票面总额' + docTotal.toFixed(2) + '不一致');
+  const summaryNote = missingSummary ? '未读到票面含税总额' :
+    '明细含税合计' + total.toFixed(2) + '，票面总额' + docTotal.toFixed(2) +
+      '，差额' + Math.abs(total - docTotal).toFixed(2) +
+      (summaryMismatch ? '，未通过' : '，通过');
+  const note = '按 COD.PROD. 条码锚点和固定坐标带读取 ' + rows.length + ' 行；折扣输出为纯数字。' + summaryNote;
+  return {
+    rows: [header, ...rows], sourceRows, invoiceLines, others: [],
+    count: rows.length, withBarcode: rows.length, bad, checked: bad === 0,
+    total, totalNet, docNet, docTax, docTotal, docNetTitle: '未税金额', docTotalTitle: '含税总额',
+    separatePrintedTotals: docTotal !== null,
+    summaryWarnings,
+    parseStrategy: 'fz-srls-coordinate-bands-v1',
+    note
+  };
+}
+
 function parseOrder(pages) {
   const repaired172 = parseRepair172FailClosed(pages);
   if (repaired172) return adaptInvoiceResult(repaired172, pages);
@@ -13925,6 +14355,8 @@ function parseOrder(pages) {
   if (repaired164) return adaptInvoiceResult(repaired164, pages);
   const deyiProforma = parseDeyiProforma(pages);
   if (deyiProforma) return adaptInvoiceResult(deyiProforma, pages);
+  const fzInvoice = parseFzSrlsInvoice(pages);
+  if (fzInvoice) return fzInvoice.blocked ? fzInvoice : adaptInvoiceResult(fzInvoice, pages);
   const columnScan = scanPrintedColumns(pages);
   let result = parseOrderByExistingLayouts(pages, columnScan);
   if (!result) return null;
@@ -13943,6 +14375,18 @@ function parseOrder(pages) {
     result.parseStrategy === 'legacy-fallback' ? '识别方式：现有兜底。原因：' + columnScan.diagnostics.join('；') + '。' : '识别方式：已适配专用版式，保留字段及总额规则。';
   result.note = route + (result.note ? '\n' + result.note : '');
   return adaptInvoiceResult(result, pages);
+}
+
+function hasNoUnresolvedInvoiceIssues(result) {
+  if (!result || result.checked !== true || Number(result.bad) !== 0) return false;
+  if (Number(result.guardFlagged || 0) !== 0) return false;
+  return !Array.isArray(result.summaryWarnings) || result.summaryWarnings.length === 0;
+}
+
+function getPagesMissingPpVerification(pageItems) {
+  if (!Array.isArray(pageItems)) return [];
+  return pageItems.filter(item => item && item.ocrInfo && item.ocrInfo.ppSkipped)
+    .map(item => item.page);
 }
 
 // Alpidee 131：严格供应商、单据号、逐页8列表头、页序和原印坐标签名；不匹配即回退。
@@ -14721,7 +15165,8 @@ async function readPdf() {
         // 没有手动给识别结果文件时，问本机识别程序要（只问一次，整份 PDF 一起识别）
         if (!activePack && !localTried) {
           localTried = true;
-          const key = currentFile.name + '|' + currentFile.size + '|' + currentFile.lastModified;
+          const ppSettings = currentPpStructureSettings();
+        const key = currentFile.name + '|' + currentFile.size + '|' + currentFile.lastModified + '|ppStructure=' + ppSettings.enabled + ':' + ppSettings.lang;
           if (localPackCache && localPackCache.key === key) { activePack = localPackCache.pack; packFromLocal = true; }
           else {
             if (!localSvc.ok) await detectLocalSvc();
@@ -14737,7 +15182,7 @@ async function readPdf() {
         }
         const pk = activePack && activePack.pages && activePack.pages[String(p)];
         const sameSize = pk && Math.abs(pk.wpt - vp.width) < 1.5 && Math.abs(pk.hpt - vp.height) < 1.5;
-        if (pk && sameSize && (pk.pp || pk.tess)) {
+        if (pk && sameSize && hasPackOcr(pk)) {
           // 本机识别包里有这一页，直接用，不再在浏览器里慢慢识别
           const o = ocrFromPack(pk, p);
           items = o.items; ocrDiffs = o.diffs; ocrInfo = o.info;
@@ -14765,14 +15210,16 @@ async function readPdf() {
       result.push({ page: p, items, tableGrid: vecGrid || (_rawPk && _rawPk.tableGrid) || null, ocr, ocrVerify, ocrDiffs, ocrInfo, deferred, _rawPk });
     }
     // 优化1：纯电子版且勾选了双引擎保障时，先用文字层验算，仅对异常页补跑 OCR
-    if (wantForceOcr && !activePack && result.length && !result.some(e => e.ocr)) {
-      let pre = null;
-      try { pre = parseOrder(result); } catch (_) {}
+    let pre = null;
+    try { if ($('order').checked || wantForceOcr) pre = parseOrder(result); } catch (_) {}
+    const needsFzPp = !!pre && (pre.parseStrategy === 'fz-srls-ocr-required' || pre.parseStrategy === 'fz-srls-pp-required');
+    const needsStandardOcr = wantForceOcr && !activePack && result.length && !result.some(e => e.ocr);
+    if (needsFzPp || needsStandardOcr) {
       const netVal = pre ? (pre.totalNet !== undefined ? pre.totalNet : pre.total) : null;
       const netOk = !pre || pre.docNet == null || Math.abs(netVal - pre.docNet) <= Math.max(0.2, (pre.count || 0) * 0.01);
       const totOk = !pre || pre.docTotal == null || Math.abs(pre.total - pre.docTotal) <= Math.max(0.2, (pre.count || 0) * 0.01);
       const cleanPass = !!(pre && !pre.bad && netOk && totOk);
-      if (cleanPass) {
+      if (cleanPass && !needsFzPp) {
         ocrPackNote = '✓ 电子版文字层逐行验算与总金额全部一致，已跳过 OCR 复核（极速出表）。';
       } else {
         const badSet = new Set();
@@ -14787,18 +15234,19 @@ async function readPdf() {
             });
           }
         }
-        const needPages = badSet.size ? [...badSet].sort((a, b) => a - b) : result.map(e => e.page);
+        const needPages = needsFzPp ? result.map(e => e.page) :
+          (badSet.size ? [...badSet].sort((a, b) => a - b) : result.map(e => e.page));
         if (!localSvc.ok) await detectLocalSvc();
         if (localSvc.ok) {
           try {
             setStatus(`文字层验算有异常，仅对第 ${needPages.join(', ')} 页调用本机 OCR 复核…`);
-            const pkg = await runLocalOcr(myJob, true, false, needPages);
+            const pkg = await runLocalOcr(myJob, true, needsFzPp, needPages);
             if (myJob !== job) return;
             if (pkg && pkg.pages) {
               activePack = pkg; packFromLocal = true;
               result.forEach(e => {
                 const pk = pkg.pages[String(e.page)];
-                if (pk && (pk.pp || pk.tess)) {
+                if (pk && hasPackOcr(pk)) {
                   try {
                     const o = ocrFromPack(pk, e.page);
                     e.ocrDiffs = o.diffs; e.ocrInfo = o.info; e.ocrVerify = true; e._rawPk = pk; packUsed++;
@@ -14807,6 +15255,8 @@ async function readPdf() {
               });
             }
           } catch (e) { localErr = (e && e.message || String(e)).slice(0, 160); }
+        } else {
+          localErr = localSvc.why || '本机 OCR 服务没有启动';
         }
       }
     }
@@ -14946,7 +15396,16 @@ function guardCoreFields(r) {
       flagged++;
       miss.forEach(m => missCount[m] = (missCount[m] || 0) + 1);
       const cur = String(row[ci] || '');
-      row[ci] = (cur.startsWith('请核对') && cur.includes('（')) ? cur.replace(/）$/, '') + '；缺' + miss.join('、') + '）' : `请核对（缺${miss.join('、')}）`;
+      const prefix = '请核对（';
+      const existingIssues = cur.startsWith(prefix) && cur.endsWith('）')
+        ? cur.slice(prefix.length, -1).split('；').filter(Boolean)
+        : [];
+      const uniqueIssues = [...new Set(existingIssues)];
+      for (const missing of miss) {
+        const issue = '缺' + missing;
+        if (!uniqueIssues.includes(issue)) uniqueIssues.push(issue);
+      }
+      row[ci] = prefix + uniqueIssues.join('；') + '）';
     }
   });
   const badNow = data.filter(i => String(rows[i][ci] || '').startsWith('请核对')).length;
@@ -15119,7 +15578,8 @@ function convert() {
       }
       const shown = showResult(r, cross, detail);
       // 当出现任何不一致（行验算失败、缺项、或总金额对不上）且之前跳过了 PP-OCRv5 时，自动补跑 PP-OCRv5 双引擎复核
-      const anySkippedPP = pageItems.some(p => p.ocr && p.ocrInfo && p.ocrInfo.ppSkipped);
+      const skippedPPPages = getPagesMissingPpVerification(pageItems);
+      const anySkippedPP = skippedPPPages.length > 0;
       const docRef = r.docTotal != null ? r.docTotal : (r.docNet != null ? r.docNet : null);
       const mineRef = (r.totalNet != null && docRef != null && Math.abs(r.totalNet - docRef) < Math.abs((r.total || 0) - docRef)) ? r.totalNet : r.total;
       const totMismatch = docRef != null && typeof mineRef === 'number' && Math.abs(mineRef - docRef) > Math.max(0.2, r.count * 0.01);
@@ -15127,7 +15587,7 @@ function convert() {
       if (anySkippedPP && hasInconsistency && localSvc.ok && window._forcePpJob !== job) {
         window._forcePpJob = job;
         const curJob = job;
-        const skippedSet = new Set(pageItems.filter(p => p.ocr && p.ocrInfo && p.ocrInfo.ppSkipped).map(p => p.page));
+        const skippedSet = new Set(skippedPPPages);
         const badRows = (r.rows || []).slice(1).filter(isBadRow);
         const badPageSet = new Set();
         for (const br of badRows) {
@@ -15146,10 +15606,10 @@ function convert() {
               const pk = pkg.pages && pkg.pages[String(item.page)];
               if (pk) {
                 const mergedPk = item._rawPk
-                  ? { ...item._rawPk, pp: pk.pp, ppMs: pk.ppMs, ppErr: pk.ppErr, ppSkipped: false }
+                  ? { ...item._rawPk, pp: pk.pp, ppMs: pk.ppMs, ppErr: pk.ppErr, ppSkipped: false, ppStructure: pk.ppStructure, ppStructureError: pk.ppStructureError }
                   : pk;
                 item._rawPk = mergedPk;
-                if (mergedPk.pp || mergedPk.tess) {
+                if (hasPackOcr(mergedPk)) {
                   const o = ocrFromPack(mergedPk, item.page);
                   if (item.ocr) { item.items = o.items; }
                   item.ocrDiffs = o.diffs; item.ocrInfo = o.info;
@@ -15280,14 +15740,24 @@ function addOcrToResult(rep, ocrCount) {
     if (rep.noPP) S.issues.push(`PP-OCRv5 没能用上，${hR(rep.noPP + ' 页')}只有一个识别引擎在读，${hR('没有交叉核对')}`);
     else if (rep.noTess) S.issues.push(`Tesseract 没能用上，${hR(rep.noTess + ' 页')}只有 PP-OCRv5 一个引擎在读，${hR('没有交叉核对')}`);
     else if (rep.dual) {
-      if (rep.nNum) S.issues.push(`两个识别引擎有 ${hR(rep.nNum + ' 处')}数字/条码读得不一样（已按校验位和金额验算自动选了，其中 ${rep.nFixed} 处改用了 Tesseract 的读法），明细在「OCR差异」页`);
+      if (rep.nNum && hasNoUnresolvedInvoiceIssues(S.r)) {
+        S.infos.push(`两个识别引擎有 ${rep.nNum} 处数字/条码差异，已按校验和金额复核自动选取结果，当前发票检查通过。详情见「OCR差异」页`);
+      } else if (rep.nNum) {
+        S.issues.push(`两个识别引擎有 ${hR(rep.nNum + ' 处')}数字/条码读得不一样（已按校验位和金额验算自动选了，其中 ${rep.nFixed} 处改用了 Tesseract 的读法），明细在「OCR差异」页`);
+      }
       else if (rep.nDiff) S.infos.push(`两个识别引擎在 ${rep.nDiff} 处文字上有细微差别，数字都一样，明细在「OCR差异」页`);
       else S.facts.push(`两个识别引擎读的内容完全一致 ${hG('✓')}`);
     } else if (rep.ppSkipped) {
       S.facts.push(`Tesseract 单引擎置信度充足，已跳过 PP-OCRv5 ${hG('✓')}`);
     }
   }
-  if (ocrPackNote) {
+  if (rep && rep.ppEngine && rep.ppEngine !== 'PP-OCRv5') {
+    const replaceEngineName = value => typeof value === 'string' ? value.replace(/PP-OCRv5/g, rep.ppEngine) : value;
+    S.issues = S.issues.map(replaceEngineName);
+    S.facts = S.facts.map(replaceEngineName);
+    S.infos = S.infos.map(replaceEngineName);
+    S.extraDetail = replaceEngineName(S.extraDetail);
+  }  if (ocrPackNote) {
     const firsts = ocrPackNote.split('\n');
     firsts.forEach(l => { if (/^⚠/.test(l)) S.issues.push(escH(l.replace(/^⚠\s*/, ''))); else S.infos.push(l.replace(/。$/, '')); });
   }
