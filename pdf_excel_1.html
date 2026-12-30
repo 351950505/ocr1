@@ -76,14 +76,7 @@
     <label title="连接本机识别程序时，电子版 PDF 也同时跑一遍双引擎 OCR 作为交叉保障"><input type="checkbox" id="forceOcr" checked> 电子版也启用双引擎核对</label>
   </div>
   <div class="bar">
-    <label title="Use PP-StructureV3 as the primary OCR engine for scanned pages"><input type="checkbox" id="ppStructure" disabled> 扫描件启用 PP-StructureV3 版面复核</label>
-    <label>语言
-      <select id="ppStructureLang" disabled>
-        <option value="it">意大利语</option>
-        <option value="ch">中文</option>
-      </select>
-    </label>
-    <label title="使用 RapidOCR ONNX Runtime 复核扫描页，适合不想安装 PP-StructureV3 的情况"><input type="checkbox" id="rapidOcr" disabled> 扫描件启用 RapidOCR 复核</label>
+    <label title="默认使用 PP-OCRv5。勾选后整份扫描件直接使用 RapidOCR，未勾选时只在 PP-OCRv5 结果异常的页面自动补跑 RapidOCR"><input type="checkbox" id="rapidOcr" disabled> 全部扫描页强制使用 RapidOCR</label>
   </div>
 
   <div class="bar">
@@ -955,7 +948,8 @@ function ocrReport(pages) {
   const sc = pages.filter(p => p.ocr || p.ocrVerify);
   if (!sc.length) return null;
   const infos = sc.map(p => p.ocrInfo || {});
-  const ppName = infos.find(info => info.ppEngine)?.ppEngine || 'PP-OCRv5';
+  const ppNames = [...new Set(infos.map(info => info.ppEngine).filter(Boolean))];
+  const ppName = ppNames.length > 1 ? ppNames.join(' / ') : (ppNames[0] || 'PP-OCRv5');
   const noPP = infos.filter(i => i.ppErr), noTess = infos.filter(i => i.tessErr);
   const lines = [];
   const ppSkipped = infos.filter(i => i.ppSkipped);
@@ -1114,9 +1108,8 @@ function showSvc() {
     : '本机识别程序：没检测到。扫描件会在浏览器里识别（较慢）。想更快：双击识别包里的「启动.bat」，再刷新本页。';
   if (localSvc.ok) {
     el.textContent += localSvc.rapidOcr
-      ? ' RapidOCR 已就绪，可按需勾选。'
+      ? ' RapidOCR 已就绪，PP-OCRv5 异常页会自动复核，也可勾选整份强制使用。'
       : ' RapidOCR 未检测到，运行 setup\\install-rapidocr.bat 后重启服务即可启用。';
-    if (localSvc.ppStructure) el.textContent += ' PP-StructureV3 也已就绪，可按需勾选。';
   }
   el.className = 'tip ' + (localSvc.ok ? 'svc-ok' : 'svc-off');
 }
@@ -1147,17 +1140,14 @@ async function runLocalOcr(myJob, forceAll = false, forcePP = false, pagesList =
 
 function currentPpStructureSettings() {
   return {
-    enabled: $('ppStructure')?.checked === true,
-    lang: $('ppStructureLang')?.value || 'it'
+    enabled: false,
+    lang: 'it'
   };
 }
-['ppStructure', 'ppStructureLang', 'rapidOcr'].forEach(id => {
-  const control = $(id);
-  if (!control) return;
-  control.addEventListener('change', () => {
-    localPackCache = null;
-    if (currentFile) convert();
-  });
+const rapidOcrControl = $('rapidOcr');
+if (rapidOcrControl) rapidOcrControl.addEventListener('change', () => {
+  localPackCache = null;
+  if (currentFile) convert();
 });
 
 function ocrToItems(lines, scale) {
@@ -15182,7 +15172,7 @@ async function readPdf() {
             if (localSvc.ok) {
               try {
                 setStatus('扫描页交给本机识别程序识别中…');
-                const pkg = await runLocalOcr(myJob, false, false, null, false, ppSettings.enabled, ppSettings.lang, rapidEnabled);
+                const pkg = await runLocalOcr(myJob, false, true, null, false, ppSettings.enabled, ppSettings.lang, rapidEnabled);
                 if (myJob !== job) return;
                 if (pkg) { activePack = pkg; packFromLocal = true; localPackCache = { key, pack: pkg }; }
               } catch (e) { localErr = (e && e.message || String(e)).slice(0, 160); }
@@ -15275,7 +15265,8 @@ async function readPdf() {
       if (packUsed) {
         const usedPP = result.some(e => e.ocrInfo && !e.ocrInfo.ppErr && !e.ocrInfo.ppSkipped);
         const usedTess = result.some(e => e.ocrInfo && !e.ocrInfo.tessErr);
-        const ppName = result.find(e => e.ocrInfo && e.ocrInfo.ppEngine)?.ocrInfo.ppEngine || 'PP-OCRv5';
+        const ppNames = [...new Set(result.map(e => e.ocrInfo && e.ocrInfo.ppEngine).filter(Boolean))];
+        const ppName = ppNames.join(' / ') || 'PP-OCRv5';
         const engDesc = (usedPP && usedTess) ? `${ppName} + Tesseract 双引擎` : usedTess ? `Tesseract 单引擎，置信度充足已跳过 ${ppName}` : `只有 ${ppName} 一个引擎`;
         const pageKind = result.some(e => e.ocr) ? '扫描页' : '电子版核对页';
         ocrPackNote = packFromLocal
@@ -15595,9 +15586,10 @@ function convert() {
       const docRef = r.docTotal != null ? r.docTotal : (r.docNet != null ? r.docNet : null);
       const mineRef = (r.totalNet != null && docRef != null && Math.abs(r.totalNet - docRef) < Math.abs((r.total || 0) - docRef)) ? r.totalNet : r.total;
       const totMismatch = docRef != null && typeof mineRef === 'number' && Math.abs(mineRef - docRef) > Math.max(0.2, r.count * 0.01);
-      const hasInconsistency = !r.checked || r.bad > 0 || r.guardFlagged > 0 || (cross && !cross.agree) || totMismatch;
+      const hasInconsistency = !r.checked || r.bad > 0 || r.guardFlagged > 0 || r.barcodeWarn > 0 || (cross && !cross.agree) || totMismatch;
       if (anySkippedPP && hasInconsistency && localSvc.ok && window._forcePpJob !== job) {
         window._forcePpJob = job;
+        window._ppFallbackRunning = true;
         const curJob = job;
         const skippedSet = new Set(skippedPPPages);
         const badRows = (r.rows || []).slice(1).filter(isBadRow);
@@ -15635,9 +15627,62 @@ function convert() {
             }
             pageItems.ocrResolved = false;
             ocrPackNote = `发现不一致，已仅对第 ${targetPages.join(',')} 页补跑 PP-OCRv5 并完成双引擎交叉复核。`;
+            window._ppFallbackRunning = false;
             convert();
-          } catch (e) {}
+          } catch (e) { window._ppFallbackRunning = false; }
         })();
+      }
+      // PP-OCRv5 是默认主引擎。若问题页已经跑过 PP-OCRv5，且金额/字段/条码校验仍异常，
+      // 只对这些页面补跑 RapidOCR，再把 RapidOCR 结果交回同一套裁决流程。
+      const rapidNeeds = pageItems.some(p => p.ocrInfo && p.ocrInfo.ppErr) ||
+        r.bad > 0 || r.guardFlagged > 0 || r.barcodeWarn > 0 || (cross && !cross.agree) || totMismatch;
+      if ((!anySkippedPP || (window._forcePpJob === job && !window._ppFallbackRunning)) && rapidNeeds && localSvc.ok && localSvc.rapidOcr &&
+          !$('rapidOcr')?.checked && window._rapidFallbackJob !== job) {
+        const rapidPages = pageItems.filter(p => p.ocr || p.ocrVerify).map(p => p.page);
+        const rapidBadPages = new Set();
+        for (const row of (r.rows || []).slice(1).filter(isBadRow)) {
+          const loc = findRowLocation(row);
+          if (loc && rapidPages.includes(loc.page)) rapidBadPages.add(loc.page);
+        }
+        const targetRapidPages = rapidBadPages.size
+          ? [...rapidBadPages].sort((a, b) => a - b)
+          : rapidPages;
+        if (targetRapidPages.length) {
+          window._rapidFallbackJob = job;
+          const curRapidJob = job;
+          (async () => {
+            try {
+              setStatus(`PP-OCRv5 结果有异常，正在仅对第 ${targetRapidPages.join(', ')} 页补跑 RapidOCR…`);
+              const ppSettings = currentPpStructureSettings();
+              const pkg = await runLocalOcr(curRapidJob, true, true, targetRapidPages, true, ppSettings.enabled, ppSettings.lang, true);
+              if (!pkg || curRapidJob !== job) return;
+              for (const item of pageItems) {
+                const pk = pkg.pages && pkg.pages[String(item.page)];
+                if (!pk) continue;
+                const mergedPk = item._rawPk
+                  ? { ...item._rawPk, pp: pk.pp, ppMs: pk.ppMs, ppErr: pk.ppErr, ppSkipped: false, ppEngine: pk.ppEngine, ppStructure: pk.ppStructure, ppStructureError: pk.ppStructureError }
+                  : pk;
+                item._rawPk = mergedPk;
+                if (hasPackOcr(mergedPk)) {
+                  const o = ocrFromPack(mergedPk, item.page);
+                  if (item.ocr) item.items = o.items;
+                  item.ocrDiffs = o.diffs; item.ocrInfo = o.info;
+                }
+              }
+              if (localPackCache && localPackCache.pack && localPackCache.pack.pages) {
+                for (const item of pageItems) {
+                  if (item._rawPk) localPackCache.pack.pages[String(item.page)] = item._rawPk;
+                }
+              }
+              pageItems.ocrResolved = false;
+              ocrPackNote = `PP-OCRv5 识别有异常，已仅对第 ${targetRapidPages.join(', ')} 页补跑 RapidOCR。`;
+              convert();
+            } catch (e) {
+              ocrPackNote = `⚠ RapidOCR 异常复核失败：${(e && e.message || String(e)).slice(0, 160)}`;
+              convert();
+            }
+          })();
+        }
       }
       return shown;
     }
