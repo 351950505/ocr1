@@ -192,7 +192,7 @@ def _predict(manifest_path: Path, output_path: Path, lang: str) -> None:
     os.environ["FLAGS_use_mkldnn"] = "0"
     from paddleocr import PPStructureV3
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     pages = manifest.get("pages")
     if not isinstance(pages, list):
         raise ValueError("Invalid page manifest")
@@ -207,8 +207,12 @@ def _predict(manifest_path: Path, output_path: Path, lang: str) -> None:
         use_doc_unwarping=False,
         use_textline_orientation=False,
         use_seal_recognition=False,
-        use_region_detection=True,
-        use_table_recognition=True,
+        # The invoice parser already detects ruled tables and snaps OCR words
+        # to their columns. Loading PP-Structure's region and table models adds
+        # several CPU predictors and was the dominant cost on this two-core PC.
+        # The normal scan review therefore focuses on layout and OCR lines.
+        use_region_detection=False,
+        use_table_recognition=False,
         use_formula_recognition=False,
         use_chart_recognition=False,
     )
