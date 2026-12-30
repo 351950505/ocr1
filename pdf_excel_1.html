@@ -15629,7 +15629,13 @@ function convert() {
             ocrPackNote = `发现不一致，已仅对第 ${targetPages.join(',')} 页补跑 PP-OCRv5 并完成双引擎交叉复核。`;
             window._ppFallbackRunning = false;
             convert();
-          } catch (e) { window._ppFallbackRunning = false; }
+          } catch (e) {
+            window._ppFallbackRunning = false;
+            if (curJob === job) {
+              ocrPackNote = `⚠ PP-OCRv5 补跑失败：${(e && e.message || String(e)).slice(0, 160)}`;
+              convert();
+            }
+          }
         })();
       }
       // PP-OCRv5 是默认主引擎。若问题页已经跑过 PP-OCRv5，且金额/字段/条码校验仍异常，
