@@ -83,6 +83,7 @@
         <option value="ch">中文</option>
       </select>
     </label>
+    <label title="使用 RapidOCR ONNX Runtime 复核扫描页，适合不想安装 PP-StructureV3 的情况"><input type="checkbox" id="rapidOcr" disabled> 扫描件启用 RapidOCR 复核</label>
   </div>
 
   <div class="bar">
@@ -954,7 +955,7 @@ function ocrReport(pages) {
   const sc = pages.filter(p => p.ocr || p.ocrVerify);
   if (!sc.length) return null;
   const infos = sc.map(p => p.ocrInfo || {});
-  const ppName = infos.some(info => info.ppEngine === 'PP-StructureV3') ? 'PP-StructureV3' : 'PP-OCRv5';
+  const ppName = infos.find(info => info.ppEngine)?.ppEngine || 'PP-OCRv5';
   const noPP = infos.filter(i => i.ppErr), noTess = infos.filter(i => i.tessErr);
   const lines = [];
   const ppSkipped = infos.filter(i => i.ppSkipped);
@@ -1023,7 +1024,7 @@ function ocrFromPack(pk, pageNo) {
     tessMs: pk.tessMs,
     tessLang: pk.tessLang,
     ppBackend: 'native',
-    ppEngine: usingStructure ? 'PP-StructureV3' : 'PP-OCRv5',
+    ppEngine: usingStructure ? 'PP-StructureV3' : (pk.ppEngine || 'PP-OCRv5'),
     ppStructureError: structureError,
     ppStructureTableCount: Array.isArray(pk.ppStructure?.tables) ? pk.ppStructure.tables.length : 0,
     fromPack: true
@@ -1073,7 +1074,7 @@ function ocrFromPack(pk, pageNo) {
 // 检测不到、或者它出错，就自动退回浏览器里自己识别（较慢）。
 const LOCAL_PORTS = [8765, 8766, 8767, 8768, 8769, 8770, 8771, 8772, 8773, 8774, 8775, 8776];
 const EXPECTED_API_VERSION = 3;
-let localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', ppStructure: false, apiVersion: 1, why: '' };
+let localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', ppStructure: false, rapidOcr: false, apiVersion: 1, why: '' };
 let localPackCache = null;           // { key, pack }：同一份 PDF 不重复识别
 async function detectLocalSvc() {
   const bases = [];
@@ -1086,13 +1087,13 @@ async function detectLocalSvc() {
       clearTimeout(tm);
       const j = await r.json();
       if (j && j.app === 'scan_ocr') {
-        localSvc = { ok: true, base: b, tesseract: !!j.tesseract, tessVersion: j.tessVersion || '', ppStructure: j.ppStructure === true, models: j.models !== false, apiVersion: j.apiVersion || 1, why: '' };
+        localSvc = { ok: true, base: b, tesseract: !!j.tesseract, tessVersion: j.tessVersion || '', ppStructure: j.ppStructure === true, rapidOcr: j.rapidOcr === true, models: j.models !== false, apiVersion: j.apiVersion || 1, why: '' };
         showSvc();
         return localSvc;
       }
     } catch (e) { /* 这个端口没有服务，试下一个 */ }
   }
-  localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', why: '没检测到' };
+  localSvc = { ok: false, base: '', tesseract: false, tessVersion: '', ppStructure: false, rapidOcr: false, why: '没检测到' };
   showSvc();
   return localSvc;
 }
@@ -1101,29 +1102,36 @@ function showSvc() {
   if (!el) return;
   const structureOption = $('ppStructure');
   const structureLanguage = $('ppStructureLang');
+  const rapidOption = $('rapidOcr');
   if (structureOption) structureOption.disabled = !localSvc.ppStructure;
   if (structureLanguage) structureLanguage.disabled = !localSvc.ppStructure;
+  if (rapidOption) rapidOption.disabled = !localSvc.rapidOcr;
   const verWarn = (localSvc.ok && (localSvc.apiVersion || 1) < EXPECTED_API_VERSION)
     ? '（⚠ 服务端版本较旧，建议替换 scan_ocr.py 并重启「启动.bat」）'
     : '';
   el.textContent = localSvc.ok
-    ? `本机识别程序：已连接${localSvc.models === false ? '，但模型文件缺失' : ''}（Tesseract ${localSvc.tesseract ? '可用，双引擎' : '没找到，只有 PP-OCRv5 一个引擎'}）${verWarn}。扫描件会交给它识别。`
+    ? `本机识别程序：已连接${localSvc.models === false ? '，但模型文件缺失' : ''}（Tesseract ${localSvc.tesseract ? '可用，双引擎' : '没找到，只有本机 OCR 一个引擎'}）${verWarn}。扫描件会交给它识别。`
     : '本机识别程序：没检测到。扫描件会在浏览器里识别（较慢）。想更快：双击识别包里的「启动.bat」，再刷新本页。';
-  if (localSvc.ok) el.textContent += localSvc.ppStructure
-    ? ' PP-StructureV3 已就绪，可按需勾选。'
-    : ' PP-StructureV3 未检测到，安装可选组件后重启服务即可启用。';
+  if (localSvc.ok) {
+    el.textContent += localSvc.rapidOcr
+      ? ' RapidOCR 已就绪，可按需勾选。'
+      : ' RapidOCR 未检测到，运行 setup\\install-rapidocr.bat 后重启服务即可启用。';
+    if (localSvc.ppStructure) el.textContent += ' PP-StructureV3 也已就绪，可按需勾选。';
+  }
   el.className = 'tip ' + (localSvc.ok ? 'svc-ok' : 'svc-off');
 }
-async function runLocalOcr(myJob, forceAll = false, forcePP = false, pagesList = null, ppOnly = false, ppStructure = null, ppStructureLang = '') {
+async function runLocalOcr(myJob, forceAll = false, forcePP = false, pagesList = null, ppOnly = false, ppStructure = null, ppStructureLang = '', rapidOcr = null) {
   if (ppStructure === null) {
     const settings = currentPpStructureSettings();
     ppStructure = settings.enabled;
     ppStructureLang = settings.lang;
   }
+  if (rapidOcr === null) rapidOcr = $('rapidOcr')?.checked === true;
   if (ppStructure && !localSvc.ppStructure) throw new Error('PP-StructureV3 未就绪，请安装组件并重启「启动.bat」');
+  if (rapidOcr && !localSvc.rapidOcr) throw new Error('RapidOCR 未就绪，请运行 setup\\install-rapidocr.bat 并重启「启动.bat」');
   const base = localSvc.base;
   const buf = await currentFile.arrayBuffer();
-  const r = await fetch(base + '/ocr?name=' + encodeURIComponent(currentFile.name) + (forceAll ? '&all=1' : '') + (forcePP ? '&force_pp=1' : '') + (ppOnly ? '&pp_only=1' : '') + (ppStructure ? '&pp_structure=1&pp_structure_lang=' + encodeURIComponent(ppStructureLang) : '') + (pagesList && pagesList.length ? '&pages=' + pagesList.join(',') : ''), { method: 'POST', body: buf });
+  const r = await fetch(base + '/ocr?name=' + encodeURIComponent(currentFile.name) + (forceAll ? '&all=1' : '') + (forcePP ? '&force_pp=1' : '') + (ppOnly ? '&pp_only=1' : '') + (ppStructure ? '&pp_structure=1&pp_structure_lang=' + encodeURIComponent(ppStructureLang) : '') + (rapidOcr ? '&rapid_ocr=1' : '') + (pagesList && pagesList.length ? '&pages=' + pagesList.join(',') : ''), { method: 'POST', body: buf });
   const j = await r.json();
   if (!j.job) throw new Error(j.error || '本机识别程序没有接受这个任务');
   for (;;) {
@@ -1143,7 +1151,7 @@ function currentPpStructureSettings() {
     lang: $('ppStructureLang')?.value || 'it'
   };
 }
-['ppStructure', 'ppStructureLang'].forEach(id => {
+['ppStructure', 'ppStructureLang', 'rapidOcr'].forEach(id => {
   const control = $(id);
   if (!control) return;
   control.addEventListener('change', () => {
@@ -15166,14 +15174,15 @@ async function readPdf() {
         if (!activePack && !localTried) {
           localTried = true;
           const ppSettings = currentPpStructureSettings();
-        const key = currentFile.name + '|' + currentFile.size + '|' + currentFile.lastModified + '|ppStructure=' + ppSettings.enabled + ':' + ppSettings.lang;
+          const rapidEnabled = $('rapidOcr')?.checked === true;
+          const key = currentFile.name + '|' + currentFile.size + '|' + currentFile.lastModified + '|ppStructure=' + ppSettings.enabled + ':' + ppSettings.lang + '|rapidOcr=' + rapidEnabled;
           if (localPackCache && localPackCache.key === key) { activePack = localPackCache.pack; packFromLocal = true; }
           else {
             if (!localSvc.ok) await detectLocalSvc();
             if (localSvc.ok) {
               try {
                 setStatus('扫描页交给本机识别程序识别中…');
-                const pkg = await runLocalOcr(myJob);
+                const pkg = await runLocalOcr(myJob, false, false, null, false, ppSettings.enabled, ppSettings.lang, rapidEnabled);
                 if (myJob !== job) return;
                 if (pkg) { activePack = pkg; packFromLocal = true; localPackCache = { key, pack: pkg }; }
               } catch (e) { localErr = (e && e.message || String(e)).slice(0, 160); }
@@ -15240,7 +15249,9 @@ async function readPdf() {
         if (localSvc.ok) {
           try {
             setStatus(`文字层验算有异常，仅对第 ${needPages.join(', ')} 页调用本机 OCR 复核…`);
-            const pkg = await runLocalOcr(myJob, true, needsFzPp, needPages);
+            const ppSettings = currentPpStructureSettings();
+            const rapidEnabled = $('rapidOcr')?.checked === true;
+            const pkg = await runLocalOcr(myJob, true, Boolean(pre && (pre.parseStrategy === 'fz-srls-ocr-required' || pre.parseStrategy === 'fz-srls-pp-required')), needPages, false, ppSettings.enabled, ppSettings.lang, rapidEnabled);
             if (myJob !== job) return;
             if (pkg && pkg.pages) {
               activePack = pkg; packFromLocal = true;
@@ -15264,7 +15275,8 @@ async function readPdf() {
       if (packUsed) {
         const usedPP = result.some(e => e.ocrInfo && !e.ocrInfo.ppErr && !e.ocrInfo.ppSkipped);
         const usedTess = result.some(e => e.ocrInfo && !e.ocrInfo.tessErr);
-        const engDesc = (usedPP && usedTess) ? 'PP-OCRv5 + Tesseract 双引擎' : usedTess ? 'Tesseract 单引擎，置信度充足已跳过 PP-OCRv5' : '只有 PP-OCRv5 一个引擎';
+        const ppName = result.find(e => e.ocrInfo && e.ocrInfo.ppEngine)?.ocrInfo.ppEngine || 'PP-OCRv5';
+        const engDesc = (usedPP && usedTess) ? `${ppName} + Tesseract 双引擎` : usedTess ? `Tesseract 单引擎，置信度充足已跳过 ${ppName}` : `只有 ${ppName} 一个引擎`;
         const pageKind = result.some(e => e.ocr) ? '扫描页' : '电子版核对页';
         ocrPackNote = packFromLocal
           ? `已用本机识别程序识别 ${packUsed} 页${pageKind}（${engDesc}），没有在浏览器里识别。`

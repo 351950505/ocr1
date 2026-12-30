@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "models")
+RAPIDOCR_RUNTIME = os.path.join(HERE, "rapidocr-runtime")
 TESSDATA = os.path.join(HERE, "tessdata")
 DPI = 300
 DET_LONG_SIDE = 1280
@@ -422,6 +423,7 @@ class PPOcr:
                 lines.append({"x0": X0, "y0": Y0, "x1": X1, "y1": Y1, "text": text, "conf": round(conf, 4)})
         return lines
 
+
     def run_with_table(self, rgb, gray_clean, cells, table_box, thr, long_side=DET_LONG_SIDE):
         """表内按单元格切分文本行并批量识别（免检测），表外区域走常规检测识别。"""
         if not cells or not table_box:
@@ -486,6 +488,72 @@ class PPOcr:
                 lines.append({"x0": X0, "y0": Y0, "x1": X1, "y1": Y1, "text": text, "conf": round(conf, 4)})
         return lines
 
+
+def rapidocr_is_installed():
+    return os.path.isdir(os.path.join(RAPIDOCR_RUNTIME, "rapidocr_onnxruntime"))
+
+
+class RapidOcr:
+    """RapidOCR ONNX Runtime adapter with the same line format as PPOcr."""
+
+    model_tag = "RapidOCR ONNX Runtime"
+
+    def __init__(self, threads=2):
+        if not rapidocr_is_installed():
+            raise RuntimeError("RapidOCR 未安装，请运行 setup\\install-rapidocr.bat")
+        import numpy as np
+        sys.path.insert(0, RAPIDOCR_RUNTIME)
+        from rapidocr_onnxruntime import RapidOCR
+        self.np = np
+        self.engine = RapidOCR()
+
+    def run(self, img, long_side=DET_LONG_SIDE):
+        from PIL import Image
+        original_w, original_h = img.size
+        scale = min(1.0, float(long_side) / max(original_w, original_h))
+        if scale < 1.0:
+            work = img.resize((max(32, int(original_w * scale)), max(32, int(original_h * scale))), Image.BILINEAR)
+        else:
+            work = img
+        arr = self.np.asarray(work)[:, :, ::-1].copy()
+        result, _ = self.engine(arr)
+        if work is not img:
+            work.close()
+        if not result:
+            return []
+        inv = 1.0 / scale
+        lines = []
+        for item in result:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            points, text, conf = item[0], str(item[1] or "").strip(), item[2]
+            if not text or not isinstance(points, (list, tuple)) or not points:
+                continue
+            coords = []
+            for point in points:
+                if isinstance(point, (list, tuple)) and len(point) >= 2:
+                    try:
+                        coords.append((float(point[0]) * inv, float(point[1]) * inv))
+                    except (TypeError, ValueError):
+                        pass
+            if not coords:
+                continue
+            try:
+                score = float(conf)
+            except (TypeError, ValueError):
+                score = 0.0
+            lines.append({
+                "x0": max(0.0, min(p[0] for p in coords)),
+                "y0": max(0.0, min(p[1] for p in coords)),
+                "x1": min(float(original_w), max(p[0] for p in coords)),
+                "y1": min(float(original_h), max(p[1] for p in coords)),
+                "text": text,
+                "conf": round(score, 4),
+            })
+        return lines
+
+    def run_with_table(self, rgb, gray_clean, cells, table_box, thr, long_side=DET_LONG_SIDE):
+        return self.run(rgb, long_side=long_side)
 
 # ------------------------------------------------------------------ Tesseract（原生程序）
 def find_tesseract():
@@ -917,6 +985,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
     n = len(doc)
     only_pages = args.get("only_pages")
     pp_only = bool(args.get("pp_only"))
+    rapid_ocr = bool(args.get("rapid_ocr"))
     pp_structure = bool(args.get("pp_structure"))
     pp_structure_lang = args.get("pp_structure_lang", "it")
     log("\n=== %s（%d 页%s）===" % (display_name, n, ("，指定页=%s" % sorted(only_pages)) if only_pages else ""))
@@ -929,6 +998,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
     t_all = time.time()
     has_chi = os.path.isfile(os.path.join(TESSDATA, "chi_sim.traineddata"))
     meta = {}
+    pp_label = getattr(pp, "model_tag", "PP-OCRv5")
     try:
         for i in range(n):
             pno = i + 1
@@ -986,6 +1056,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                             _render_cache.popitem(last=False)
             entry = {"wpt": round(wpt, 2), "hpt": round(hpt, 2), "w": img_w, "h": img_h,
                      "rotation": rotation,
+                     "ppEngine": pp_label,
                      "k": k_val, "pp": None, "tess": None, "tessLang": langs,
                      "ppErr": None, "tessErr": None, "ppSkipped": False}
             pages[str(pno)] = entry
@@ -1037,17 +1108,17 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                 words = _tess_refine_numeric_cells(tess_exe, clean_arr, t_cells, col_xs, words, langs, tmpdir, pno)
                 e["tess"] = words
             uncertain, reason = _tess_uncertain(words, nchars)
-            if not uncertain and not args.get("force_pp"):
+            if not uncertain and not args.get("force_pp") and not rapid_ocr:
                 e["ppSkipped"] = True
                 if not pp_structure:
                     try:
                         os.remove(bmp)
                     except OSError:
                         pass
-                log("第 %d 页：Tesseract %.1f 秒，%d 词（%s，置信充足，跳过 PP-OCRv5）" % (pno, ms / 1000, len(words or []), reason))
+                log("第 %d 页：Tesseract %.1f 秒，%d 词（%s，置信充足，跳过 %s）" % (pno, ms / 1000, len(words or []), reason, pp_label))
             else:
-                log("第 %d 页：Tesseract %s，%d 词（%s），加入 PP-OCRv5 复核队列…" % (
-                    pno, ("%.1f 秒" % (ms / 1000)) if words is not None else "失败：" + str(err), len(words or []), reason))
+                log("第 %d 页：Tesseract %s，%d 词（%s），加入 %s 复核队列…" % (
+                    pno, ("%.1f 秒" % (ms / 1000)) if words is not None else "失败：" + str(err), len(words or []), reason, pp_label))
                 pp_tasks.append((pno, bmp, nchars, clean_arr, t_cells, t_box, t_thr, col_xs))
 
         if pp_tasks:
@@ -1067,9 +1138,9 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                         else:
                             e["pp"] = pp.run(rgb, long_side=ls)
                     e["ppMs"] = int((time.time() - t0) * 1000)
-                    log("第 %d 页：PP-OCRv5 %.1f 秒，%d 行" % (pno, e["ppMs"] / 1000, len(e["pp"] or [])))
+                    log("第 %d 页：%s %.1f 秒，%d 行" % (pno, pp_label, e["ppMs"] / 1000, len(e["pp"] or [])))
                 except Exception as ex:
-                    e["ppErr"] = ("PP-OCRv5 出错：%s" % ex)[:200]
+                    e["ppErr"] = ("%s 出错：%s" % (pp_label, ex))[:200]
                 finally:
                     if not pp_structure:
                         try:
@@ -1077,7 +1148,7 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
                         except OSError:
                             pass
 
-            say(page=pp_tasks[0][0], total=n, msg="PP-OCRv5 并行复核 %d 页中…" % len(pp_tasks))
+            say(page=pp_tasks[0][0], total=n, msg="%s 并行复核 %d 页中…" % (pp_label, len(pp_tasks)))
             if pp_workers == 1:
                 for item in pp_tasks:
                     _run_pp_one(item)
@@ -1091,15 +1162,14 @@ def build_pack(pdf_source, display_name, args, pp, tess_exe, progress=None):
             pool.shutdown(wait=True)
         shutil.rmtree(tmpdir, ignore_errors=True)
         doc.close()
-    pp_label = getattr(pp, "model_tag", "PP-OCRv5")
     pack = {"version": PACK_VERSION, "source": display_name, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
             "ppStructureLang": pp_structure_lang if pp_structure else None,
-            "engines": {"pp": "PP-OCRv5（%s，本机 onnxruntime CPU）" % pp_label,
+            "engines": {"pp": "%s（本机 onnxruntime CPU）" % pp_label,
                         "tess": tess_version(tess_exe) if tess_exe and not args["no_tess"] else None},
             "pages": pages}
     ok_pp = sum(1 for e in pages.values() if e["pp"] is not None)
     ok_ts = sum(1 for e in pages.values() if e["tess"] is not None)
-    log("完成：识别 %d 页（PP-OCRv5 成功 %d 页，Tesseract 成功 %d 页），共 %.1f 秒" % (len(pages), ok_pp, ok_ts, time.time() - t_all))
+    log("完成：识别 %d 页（%s 成功 %d 页，Tesseract 成功 %d 页），共 %.1f 秒" % (len(pages), pp_label, ok_pp, ok_ts, time.time() - t_all))
     return pack
 
 
@@ -1123,29 +1193,35 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
     from urllib.parse import urlparse, parse_qs, unquote
     import uuid
 
-    state = {"pp": None, "tess": None, "tess_checked": False}
+    state = {"pp": None, "rapid": None, "tess": None, "tess_checked": False}
     jobs = {}
     init_lock = threading.Lock()         # 防止预加载与首个请求并发初始化模型
     jobs_lock = threading.Lock()
     run_lock = threading.Lock()          # 一次只识别一份，免得抢 CPU
     MAX_BODY = 400 * 1024 * 1024
 
-    def get_engines():
+    def get_engines(use_rapid=False):
         with init_lock:
-            if state["pp"] is None:
-                state["pp"] = PPOcr(args["pp_threads"])
+            if use_rapid:
+                if state["rapid"] is None:
+                    state["rapid"] = RapidOcr(args["pp_threads"])
+                engine = state["rapid"]
+            else:
+                if state["pp"] is None:
+                    state["pp"] = PPOcr(args["pp_threads"])
+                engine = state["pp"]
             if not state["tess_checked"]:
                 state["tess"] = None if args["no_tess"] else find_tesseract()
                 state["tess_checked"] = True
-            return state["pp"], state["tess"]
+            return engine, state["tess"]
 
     def run_job(jid, data, name, force_all, force_pp=False, pp_only=False, only_pages=None,
-                pp_structure=False, pp_structure_lang="it"):
+                pp_structure=False, pp_structure_lang="it", rapid_ocr=False):
         job = jobs[jid]
         try:
             with run_lock:
                 job["state"], job["msg"] = "running", "加载识别模型…"
-                pp, tess = get_engines()
+                pp, tess = get_engines(rapid_ocr)
                 a = dict(args)
                 a["all"] = force_all
                 a["force_pp"] = force_pp
@@ -1153,6 +1229,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 a["only_pages"] = only_pages
                 a["pp_structure"] = pp_structure
                 a["pp_structure_lang"] = pp_structure_lang
+                a["rapid_ocr"] = rapid_ocr
                 job["pack"] = build_pack(data, name, a, pp, tess,
                                          progress=lambda **k: job.update({"msg": k.get("msg", ""), "page": k.get("page"), "total": k.get("total")}))
             job["state"] = "done"
@@ -1216,6 +1293,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                 return self._json(200, {"ok": True, "app": "scan_ocr", "version": PACK_VERSION, "apiVersion": API_VERSION,
                                         "tesseract": bool(exe), "tessVersion": tess_version(exe) if exe else None,
                                         "ppStructure": pp_structure_is_installed(),
+                                        "rapidOcr": rapidocr_is_installed(),
                                         "models": (os.path.isfile(os.path.join(MODELS, "ppocrv5_dict.txt")) and
                                                   any(os.path.isfile(os.path.join(MODELS, f)) for f in ("PP-OCRv5_server_det_infer.onnx", "PP-OCRv5_mobile_det_infer.onnx")) and
                                                   any(os.path.isfile(os.path.join(MODELS, f)) for f in ("PP-OCRv5_server_rec_infer.onnx", "PP-OCRv5_mobile_rec_infer.onnx")))})
@@ -1342,11 +1420,14 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
             force_all = (q.get("all") or ["0"])[0] in ("1", "true")
             force_pp = (q.get("force_pp") or ["0"])[0] in ("1", "true")
             pp_only = (q.get("pp_only") or ["0"])[0] in ("1", "true")
+            rapid_ocr = (q.get("rapid_ocr") or ["0"])[0] in ("1", "true")
             pp_structure = (q.get("pp_structure") or ["0"])[0] in ("1", "true")
             pp_structure_lang = (q.get("pp_structure_lang") or ["it"])[0]
             if pp_structure_lang not in ("it", "ch"):
                 return self._json(400, {"error": "PP-StructureV3 语言仅支持 it 或 ch"})
             if pp_structure:
+                force_all = True
+            if rapid_ocr:
                 force_all = True
             pages_raw = (q.get("pages") or [""])[0]
             only_pages = {int(x) for x in pages_raw.split(",") if x.strip().isdigit()} or None
@@ -1367,7 +1448,7 @@ def serve(host, port, args, open_browser=False, allow_any_origin=False):
                     jobs.pop(old, None)
             threading.Thread(target=run_job,
                              args=(jid, data, name, force_all, force_pp, pp_only, only_pages,
-                                   pp_structure, pp_structure_lang), daemon=True).start()
+                                   pp_structure, pp_structure_lang, rapid_ocr), daemon=True).start()
             self._json(200, {"job": jid})
 
     srv = None
@@ -1435,6 +1516,7 @@ def check_env():
         log("  语言包 %-8s %s" % (l, "正常" if os.path.isfile(p) else "缺失（Tesseract 将不能读这种语言）"))
     exe = find_tesseract()
     log("  PP-StructureV3: %s" % ("available" if pp_structure_is_installed() else "optional component not installed"))
+    log("  RapidOCR: %s" % ("available" if rapidocr_is_installed() else "optional component not installed"))
     if exe:
         log("  Tesseract：" + exe)
         log("    版本：" + tess_version(exe))
@@ -1465,7 +1547,7 @@ def main(argv):
     _lower_process_priority()
     args = {"all": False, "no_tess": False, "tess_workers": min(2, max(1, (os.cpu_count() or 4) // 2)), "pp_threads": max(1, min(4, (os.cpu_count() or 4) // 2)), "check": False,
             "serve": False, "open": False, "port": 8765, "host": "127.0.0.1", "any_origin": False,
-            "pp_structure": False, "pp_structure_lang": "it"}
+            "pp_structure": False, "pp_structure_lang": "it", "rapid_ocr": False}
     files = []
     it = iter(argv)
     for a in it:
@@ -1481,6 +1563,9 @@ def main(argv):
             if args["pp_structure_lang"] not in ("it", "ch"):
                 log("PP-StructureV3 language must be it or ch")
                 return 2
+        elif a == "--rapidocr":
+            args["rapid_ocr"] = True
+            args["all"] = True
         elif a == "--check":
             args["check"] = True
         elif a == "--tess-workers":
@@ -1507,13 +1592,13 @@ def main(argv):
         log(__doc__)
         return 2
     t0 = time.time()
-    pp = PPOcr(args["pp_threads"])
-    log("PP-OCRv5 模型已加载（%.1f 秒）" % (time.time() - t0))
+    pp = RapidOcr(args["pp_threads"]) if args["rapid_ocr"] else PPOcr(args["pp_threads"])
+    log("%s 模型已加载（%.1f 秒）" % (getattr(pp, "model_tag", "PP-OCRv5"), time.time() - t0))
     tess_exe = None if args["no_tess"] else find_tesseract()
     if tess_exe:
         log("Tesseract：" + tess_version(tess_exe))
     elif not args["no_tess"]:
-        log("提示：没找到 Tesseract，只会用 PP-OCRv5 一个引擎（没有交叉核对），网页工具会在最上面提示。")
+        log("提示：没找到 Tesseract，只会用 %s 一个引擎（没有交叉核对），网页工具会在最上面提示。" % getattr(pp, "model_tag", "PP-OCRv5"))
     rc = 0
     for f in files:
         f = f.strip().strip('"')

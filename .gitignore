@@ -5,6 +5,7 @@ venv/
 .venv-ppstructure/
 ppstructure-runtime/
 ppstructure-models/
+rapidocr-runtime/
 scan_ocr.pid
 .idea/
 .vscode/
